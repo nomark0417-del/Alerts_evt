@@ -1,4 +1,4 @@
-```python
+'import'
 """
 텔레그램 기반 AI 금융 매크로 분석 및 사고력 훈련 봇 (main.py)
 기반 아키텍처: https://m.blog.naver.com/jaemin7362/224315588618 (260614 텔레그램 기반 금융 ai봇 구축기)
@@ -506,4 +506,3 @@ if __name__ == "__main__":
         print("\n" + "=" * 60)
         print(output)
         print("=" * 60)
-```
