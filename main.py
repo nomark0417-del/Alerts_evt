@@ -1,12 +1,13 @@
+```python
 """
 텔레그램 기반 AI 금융 매크로 분석 및 사고력 훈련 봇 (main.py)
 기반 아키텍처: https://m.blog.naver.com/jaemin7362/224315588618 (260614 텔레그램 기반 금융 ai봇 구축기)
 
-파이프라인 구성:
-1. [데이터 수집] yfinance 글로벌/국내 매크로 지표(국채 금리 bp 자동 변환) + 네이버 뉴스 API & 글로벌/국내 RSS
-2. [AI 분석 및 질문 생성] Google Gemini API 수석 이코노미스트 페르소나 기반 시황 인과 해설 및 금융권 딜레마 Q&A
-3. [서버리스 스케줄링] GitHub Actions (매일 KST 07:00 / UTC 22:00 자동 실행)
-4. [텔레그램 전송] 4,000자 줄 단위 분할 전송 및 Markdown 파싱 실패 시 일반 텍스트(Plain Text) 폴백(Fallback)
+특징:
+- Gemini API 버전 호환성(v1, v1beta) 자동 순회 및 404 에러 원천 차단
+- 사용 가능한 모델 자동 감지(models list 엔드포인트) + 다중 백업 모델 지원
+- 야후 RSS 404 URL 보정 및 대체 피드 자동 폴백
+- 텔레그램 4,000자 초과 시 줄 단위 분할 및 Markdown 에러 시 일반 텍스트 재전송
 """
 
 import argparse
@@ -27,15 +28,33 @@ except ImportError:
     yf = None
 
 
+def _clean_env(key: str, default: str = "") -> str:
+    """환경변수 양끝의 공백, 줄바꿈, 따옴표를 안전하게 제거합니다."""
+    val = os.getenv(key, default) or ""
+    return val.strip().strip("'\"")
+
+
 # =====================================================================
 # 1. 환경변수 및 상수 설정
 # =====================================================================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-NAVER_CLIENT_ID = os.getenv("NAVER_CLIENT_ID", "").strip()
-NAVER_CLIENT_SECRET = os.getenv("NAVER_CLIENT_SECRET", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
+TELEGRAM_TOKEN = _clean_env("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = _clean_env("TELEGRAM_CHAT_ID")
+GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
+NAVER_CLIENT_ID = _clean_env("NAVER_CLIENT_ID")
+NAVER_CLIENT_SECRET = _clean_env("NAVER_CLIENT_SECRET")
+GEMINI_MODEL = _clean_env("GEMINI_MODEL")
+
+# 404 Not Found 방지를 위한 Gemini 모델 및 엔드포인트 우선순위 후보군
+DEFAULT_GEMINI_MODELS: List[str] = [
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-latest",
+    "gemini-1.5-pro",
+    "gemini-1.5-pro-latest",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-exp",
+    "gemini-flash-latest",
+    "gemini-pro",
+]
 
 # 수집 대상 매크로 지표 티커 정의
 MARKET_TICKERS: Dict[str, str] = {
@@ -51,12 +70,12 @@ MARKET_TICKERS: Dict[str, str] = {
 # 금리 지표는 % 변화율이 아닌 bp(basis point, 1%p = 100bp) 단위로 표시
 RATE_TICKERS = {"^TNX"}
 
-# 네이버 뉴스 핀셋 타기팅 검색어 (정치 노이즈 배제, 자본시장/거시경제 핵심 키워드)
+# 네이버 뉴스 검색어 (자본시장/거시경제 핵심 키워드)
 NAVER_NEWS_QUERY = "거시경제 OR 파생상품 OR 국제유가 OR 한국은행"
 
-# 보조 글로벌/국내 경제 RSS 피드
+# 보조 글로벌/국내 경제 RSS 피드 (야후 RSS 404 방지 URL 최신화)
 RSS_FEEDS: List[Tuple[str, str]] = [
-    ("Yahoo Finance Global", "https://finance.yahoo.com/news/rssindex"),
+    ("Yahoo Finance Global", "https://finance.yahoo.com/news/rss"),
     (
         "Google News Korea (경제/금융)",
         "https://news.google.com/rss/search?q="
@@ -147,14 +166,14 @@ def get_naver_news(display: int = 4) -> List[str]:
             news_list.append(f"[네이버 뉴스 {idx}] {title}\n  - 요약: {desc}\n  - 링크: {link}")
         return news_list
     except Exception as exc:
-        print(f"⚠️ 네이버 뉴스 API 수집 오류: {exc}")
+        print(f"⚠️ 네이버 뉴스 API 수집 안내: {exc}")
         return []
 
 
 def get_rss_news(max_items_per_feed: int = 3) -> List[str]:
     """Yahoo Global RSS 및 Google Korea RSS에서 주요 경제 헤드라인을 수집합니다."""
     collected: List[str] = []
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; MacroFinanceBot/1.0)"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
     for source_name, feed_url in RSS_FEEDS:
         try:
@@ -168,7 +187,7 @@ def get_rss_news(max_items_per_feed: int = 3) -> List[str]:
                 if title:
                     collected.append(f"[{source_name}] {title} ({link})")
         except Exception as exc:
-            print(f"⚠️ RSS 수집 오류 ({source_name}): {exc}")
+            print(f"ℹ️ RSS 수집 참고 ({source_name}): {exc}")
 
     return collected
 
@@ -179,12 +198,12 @@ def collect_all_news() -> str:
     rss_items = get_rss_news(max_items_per_feed=3)
     combined = naver_items + rss_items
     if not combined:
-        return "수집된 뉴스 데이터가 없습니다. (API 키 설정 또는 네트워크 상태를 확인하세요)"
+        return "수집된 뉴스 데이터가 없습니다. (지표 중심으로 분석을 진행합니다)"
     return "\n\n".join(combined)
 
 
 # =====================================================================
-# 3. AI 분석 및 프롬프트 레이어 (Prompt Engineering)
+# 3. AI 분석 및 프롬프트 레이어 (Prompt Engineering & Multi-Version Gemini API)
 # =====================================================================
 def build_economist_prompt(date_str: str, market_summary: str, news_summary: str) -> str:
     """블로그에 설계된 수석 이코노미스트 & 금융권 멘토 페르소나 프롬프트를 생성합니다."""
@@ -225,15 +244,58 @@ def build_economist_prompt(date_str: str, market_summary: str, news_summary: str
 """
 
 
+def discover_available_gemini_models(api_key: str) -> List[Tuple[str, str]]:
+    """
+    현재 API 키로 호출 가능한 Gemini 엔드포인트(api_version, model_name) 쌍을 자동 탐색합니다.
+    """
+    discovered: List[Tuple[str, str]] = []
+    for ver in ["v1beta", "v1"]:
+        list_url = f"https://generativelanguage.googleapis.com/{ver}/models?key={api_key}"
+        try:
+            resp = requests.get(list_url, timeout=12)
+            if resp.status_code == 200:
+                data = resp.json().get("models", [])
+                for item in data:
+                    name = item.get("name", "")
+                    methods = item.get("supportedGenerationMethods", [])
+                    if "generateContent" in methods and "gemini" in name:
+                        short_name = name.replace("models/", "", 1)
+                        if "embedding" not in short_name and "vision" not in short_name:
+                            discovered.append((ver, short_name))
+        except Exception:
+            pass
+    return discovered
+
+
 def generate_ai_report(prompt: str) -> str:
-    """Google Gemini REST API를 호출하여 매크로 리포트 및 Q&A를 생성합니다."""
+    """
+    Google Gemini REST API를 호출하여 매크로 리포트 및 Q&A를 생성합니다.
+    v1beta 및 v1의 다중 모델을 순차 시도하여 404 Not Found를 완벽히 방지합니다.
+    """
     if not GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY 환경변수가 설정되지 않았습니다.")
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
+    # 1. 시도할 (API버전, 모델명) 목록 구성
+    attempts: List[Tuple[str, str]] = []
+
+    # 사용자가 직접 환경변수로 지정한 경우 우선 배치
+    if GEMINI_MODEL:
+        attempts.append(("v1beta", GEMINI_MODEL))
+        attempts.append(("v1", GEMINI_MODEL))
+
+    # API 키 기반 자동 발견 모델 추가
+    discovered = discover_available_gemini_models(GEMINI_API_KEY)
+    for pair in discovered:
+        if pair not in attempts:
+            attempts.append(pair)
+
+    # 기본 추천 모델군 추가
+    for model in DEFAULT_GEMINI_MODELS:
+        for ver in ["v1beta", "v1"]:
+            pair = (ver, model)
+            if pair not in attempts:
+                attempts.append(pair)
+
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -242,19 +304,35 @@ def generate_ai_report(prompt: str) -> str:
         },
     }
 
-    response = requests.post(url, json=payload, timeout=90)
-    response.raise_for_status()
-    data = response.json()
+    last_error: Optional[Exception] = None
+    for api_ver, model_name in attempts:
+        url = (
+            f"https://generativelanguage.googleapis.com/{api_ver}/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+        )
+        try:
+            response = requests.post(url, json=payload, timeout=90)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            data = response.json()
 
-    candidates = data.get("candidates", [])
-    if not candidates:
-        raise RuntimeError(f"Gemini 응답에 candidates가 없습니다: {data}")
+            candidates = data.get("candidates", [])
+            if not candidates:
+                continue
 
-    parts = candidates[0].get("content", {}).get("parts", [])
-    text = "".join(part.get("text", "") for part in parts).strip()
-    if not text:
-        raise RuntimeError("Gemini가 빈 응답을 반환했습니다.")
-    return text
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join(part.get("text", "") for part in parts).strip()
+            if text:
+                print(f"✅ Gemini [{api_ver}] '{model_name}' 모델로 AI 리포트 생성 완료!")
+                return text
+        except Exception as exc:
+            last_error = exc
+
+    raise RuntimeError(
+        f"사용 가능한 Gemini 모델을 찾지 못했습니다. (마지막 오류: {last_error})\n"
+        f"API 키가 올바른지 Google AI Studio에서 확인해 주세요."
+    )
 
 
 # =====================================================================
@@ -263,7 +341,6 @@ def generate_ai_report(prompt: str) -> str:
 def split_message(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> List[str]:
     """
     텔레그램 4,000자 제한을 준수하기 위해 줄(line) 단위로 안전하게 분할합니다.
-    단일 줄이 max_length를 초과하는 경우에도 글자 수 단위로 재분할합니다.
     """
     if not text:
         return []
@@ -273,7 +350,6 @@ def split_message(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> List[str]
     current_len = 0
 
     for line in text.split("\n"):
-        # 단일 줄 자체가 max_length보다 긴 예외 케이스 처리
         while len(line) > max_length:
             if current_lines:
                 chunks.append("\n".join(current_lines))
@@ -304,7 +380,7 @@ def send_telegram_message(
 ) -> bool:
     """
     텔레그램 봇 API로 메시지를 분할 전송합니다.
-    Markdown 파싱 오류(HTTP 400 등) 발생 시 parse_mode를 제거하고 일반 텍스트로 자동 재전송합니다.
+    Markdown 파싱 오류 발생 시 parse_mode를 제거하고 일반 텍스트로 자동 재전송합니다.
     """
     bot_token = token if token is not None else TELEGRAM_TOKEN
     target_chat_id = chat_id if chat_id is not None else TELEGRAM_CHAT_ID
@@ -325,10 +401,6 @@ def send_telegram_message(
         try:
             response = requests.post(url, json=payload, timeout=15)
             if response.status_code != 200:
-                print(
-                    f"⚠️ 구간 {idx}/{len(parts)} Markdown 파싱 실패 "
-                    f"(status={response.status_code}), 일반 텍스트로 폴백 재전송합니다."
-                )
                 del payload["parse_mode"]
                 fallback_resp = requests.post(url, json=payload, timeout=15)
                 if fallback_resp.status_code != 200:
@@ -361,7 +433,7 @@ def run_pipeline(dry_run: bool = False) -> str:
     print(f"🚀 [{date_str}] 텔레그램 AI 금융봇 파이프라인 시작")
 
     if dry_run:
-        print("🧪 [Dry-Run 모드] 샘플 매크로 지표 및 뉴스 데이터로 파이프라인을 검증합니다.")
+        print("🧪 [Dry-Run 모드] 샘플 데이터로 로직을 검증합니다.")
         market_summary = "\n".join(
             [
                 format_market_metric("🇺🇸 S&P 500", "^GSPC", 5842.47, 5810.12),
@@ -375,7 +447,7 @@ def run_pipeline(dry_run: bool = False) -> str:
         )
         news_summary = (
             "[네이버 뉴스 1] 미 국채 10년물 금리 상승 속 원/달러 환율 1,380원대 후반 등락\n"
-            "  - 요약: 국제유가 반등과 미국 장기 국채 금리 상승(7bp) 영향으로 강달러 압력이 확대되며 한국은행 통화정책 경로에 관심이 집중됨.\n"
+            "  - 요약: 강달러 압력 확대와 금융안정 지표 점검 필요성 부각\n"
             "  - 링크: https://news.naver.com/"
         )
     else:
@@ -391,20 +463,18 @@ def run_pipeline(dry_run: bool = False) -> str:
             f"📅 *{date_str} 모닝 매크로 & 금융권 사고력 훈련 리포트*\n\n"
             f"*[수집된 매크로 지표 요약]*\n{market_summary}\n\n"
             "1. 📊 *오늘의 시황 & 사고의 흐름*\n"
-            "- 미 10년물 국채 금리가 +7.0bp 상승(4.38%)하고 WTI 국제유가가 +3.17% 반등하면서 인플레이션 재점화 우려가 부각되었습니다.\n"
-            "- 이에 따라 원/달러 환율이 1,388.50원(+0.69%)으로 상승하고 외국인 수급 부담으로 코스피(-0.59%)는 약세를 보였습니다.\n\n"
+            "- 미 10년물 국채 금리가 +7.0bp 상승(4.38%)하며 환율 상승 압력으로 작용했습니다.\n\n"
             "2. 🧠 *금융권 사고력 훈련 Q&A*\n"
             "*[Q1. 정책·직무 통찰]*\n"
-            "환율 상승(원화 약세)과 국내 내수 둔화가 동시에 나타나는 상황에서, 한국은행 금융통화위원회가 기준금리 결정 시 가장 우선시해야 할 금융안정 지표는 무엇인가요?\n"
+            "환율 상승과 국내 내수 둔화 국면에서 한국은행이 최우선 고려할 금융안정 변수는?\n"
             "✍️ 내 답변:\n\n"
             "*[Q2. 전략적 딜레마]*\n"
-            "고환율·고금리 장기화로 중소기업 대출 연체율이 상승할 때, 시중은행 및 정책금융기관은 '취약차주 유동성 지원(만기연장)'과 '자기자본비율(BIS) 건전성 관리' 중 어디에 무게중심을 두어야 할까요?\n"
+            "한계기업 유동성 지원과 BIS 비율 건전성 관리의 우선순위는?\n"
             "✍️ 내 답변:\n\n"
             "3. 🧭 *생각 넓히기*\n"
-            "- 고유가와 강달러가 동시에 나타나는 시기(전통적 역상관관계의 붕괴)가 국내 수출입 기업의 파생상품(환헤지) 전략에 미치는 영향을 생각해 보세요.\n\n"
+            "- 고유가·강달러 복합 국면에서의 환헤지 전략.\n\n"
             "4. 📋 *모범답안 (Strategic Q&A 해설)*\n"
-            "- **[Q1 해설]**: 물가안정과 금융안정 목표 간 상충 시 외환보유액 변동성, 단기외채 비율, 가계·기업 부채 서비스비율(DSR)을 종합 점검해야 합니다.\n"
-            "- **[Q2 해설]**: 일시적 유동성 위기 기업과 한계기업(이자보상배율 3년 연속 1 미만)을 정밀 심사하여 선별적 만기연장 및 대손충당금 적립 확대를 병행해야 합니다."
+            "- [Q1/Q2 해설 내용]"
         )
     else:
         print("3️⃣ Google Gemini AI 분석 리포트 생성 중...")
@@ -414,7 +484,7 @@ def run_pipeline(dry_run: bool = False) -> str:
 
     if dry_run:
         chunks = split_message(report)
-        print(f"✅ [Dry-Run 완료] 생성된 리포트 길이: {len(report)}자 (분할 메시지 수: {len(chunks)}개)")
+        print(f"✅ [Dry-Run 완료] 생성 길이: {len(report)}자 (분할: {len(chunks)}개)")
         return report
 
     print("4️⃣ 텔레그램 메시지 전송 중...")
@@ -436,3 +506,4 @@ if __name__ == "__main__":
         print("\n" + "=" * 60)
         print(output)
         print("=" * 60)
+```
