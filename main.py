@@ -1,4 +1,3 @@
-'import'
 """
 텔레그램 기반 AI 금융 매크로 분석 및 사고력 훈련 봇 (main.py)
 기반 아키텍처: https://m.blog.naver.com/jaemin7362/224315588618 (260614 텔레그램 기반 금융 ai봇 구축기)
@@ -46,14 +45,14 @@ GEMINI_MODEL = _clean_env("GEMINI_MODEL")
 
 # 404 Not Found 방지를 위한 Gemini 모델 및 엔드포인트 우선순위 후보군
 DEFAULT_GEMINI_MODELS: List[str] = [
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-latest",
-    "gemini-1.5-pro",
-    "gemini-1.5-pro-latest",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
     "gemini-2.0-flash",
-    "gemini-2.0-flash-exp",
     "gemini-flash-latest",
-    "gemini-pro",
+    "gemini-pro-latest",
+    "gemini-2.0-flash-exp",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
 ]
 
 # 수집 대상 매크로 지표 티커 정의
@@ -248,6 +247,16 @@ def discover_available_gemini_models(api_key: str) -> List[Tuple[str, str]]:
     """
     현재 API 키로 호출 가능한 Gemini 엔드포인트(api_version, model_name) 쌍을 자동 탐색합니다.
     """
+    excluded_keywords = (
+        "embedding",
+        "vision",
+        "tts",
+        "image",
+        "audio",
+        "robotics",
+        "computer-use",
+        "deep-research",
+    )
     discovered: List[Tuple[str, str]] = []
     for ver in ["v1beta", "v1"]:
         list_url = f"https://generativelanguage.googleapis.com/{ver}/models?key={api_key}"
@@ -260,10 +269,10 @@ def discover_available_gemini_models(api_key: str) -> List[Tuple[str, str]]:
                     methods = item.get("supportedGenerationMethods", [])
                     if "generateContent" in methods and "gemini" in name:
                         short_name = name.replace("models/", "", 1)
-                        if "embedding" not in short_name and "vision" not in short_name:
+                        if not any(kw in short_name for kw in excluded_keywords):
                             discovered.append((ver, short_name))
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"ℹ️ Gemini 모델 목록 조회 참고 ({ver}): {exc}")
     return discovered
 
 
@@ -283,18 +292,18 @@ def generate_ai_report(prompt: str) -> str:
         attempts.append(("v1beta", GEMINI_MODEL))
         attempts.append(("v1", GEMINI_MODEL))
 
-    # API 키 기반 자동 발견 모델 추가
-    discovered = discover_available_gemini_models(GEMINI_API_KEY)
-    for pair in discovered:
-        if pair not in attempts:
-            attempts.append(pair)
-
-    # 기본 추천 모델군 추가
+    # 안정적인 기본 모델군 우선 시도
     for model in DEFAULT_GEMINI_MODELS:
         for ver in ["v1beta", "v1"]:
             pair = (ver, model)
             if pair not in attempts:
                 attempts.append(pair)
+
+    # API 키 기반 자동 발견 모델 추가 (폴백용)
+    discovered = discover_available_gemini_models(GEMINI_API_KEY)
+    for pair in discovered:
+        if pair not in attempts:
+            attempts.append(pair)
 
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -328,6 +337,7 @@ def generate_ai_report(prompt: str) -> str:
                 return text
         except Exception as exc:
             last_error = exc
+            print(f"ℹ️ Gemini [{api_ver}] '{model_name}' 시도 실패: {exc}")
 
     raise RuntimeError(
         f"사용 가능한 Gemini 모델을 찾지 못했습니다. (마지막 오류: {last_error})\n"
@@ -382,14 +392,20 @@ def send_telegram_message(
     텔레그램 봇 API로 메시지를 분할 전송합니다.
     Markdown 파싱 오류 발생 시 parse_mode를 제거하고 일반 텍스트로 자동 재전송합니다.
     """
-    bot_token = token if token is not None else TELEGRAM_TOKEN
-    target_chat_id = chat_id if chat_id is not None else TELEGRAM_CHAT_ID
+    bot_token = (token if token is not None else TELEGRAM_TOKEN).strip()
+    if bot_token.lower().startswith("bot") and ":" in bot_token:
+        bot_token = bot_token[3:]
+    target_chat_id = (chat_id if chat_id is not None else TELEGRAM_CHAT_ID).strip()
 
     if not bot_token or not target_chat_id:
         raise ValueError("TELEGRAM_TOKEN 또는 TELEGRAM_CHAT_ID 환경변수가 설정되지 않았습니다.")
 
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     parts = split_message(text, max_length=TELEGRAM_MAX_LENGTH)
+    if not parts:
+        print("⚠️ 전송할 메시지 본문이 비어 있습니다.")
+        return False
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     all_success = True
 
     for idx, part in enumerate(parts, start=1):
@@ -400,11 +416,24 @@ def send_telegram_message(
         }
         try:
             response = requests.post(url, json=payload, timeout=15)
+            if response.status_code == 429:
+                retry_after = response.json().get("parameters", {}).get("retry_after", 3)
+                print(f"⏳ 텔레그램 요청 제한(429). {retry_after}초 후 재시도합니다.")
+                time.sleep(float(retry_after))
+                response = requests.post(url, json=payload, timeout=15)
+
             if response.status_code != 200:
+                print(
+                    f"ℹ️ 구간 {idx}/{len(parts)} Markdown 전송 실패 "
+                    f"(HTTP {response.status_code}): {response.text}"
+                )
                 del payload["parse_mode"]
                 fallback_resp = requests.post(url, json=payload, timeout=15)
                 if fallback_resp.status_code != 200:
-                    print(f"⚠️ 구간 {idx}/{len(parts)} 폴백 전송 실패: {fallback_resp.text}")
+                    print(
+                        f"⚠️ 구간 {idx}/{len(parts)} 폴백 전송 실패 "
+                        f"(HTTP {fallback_resp.status_code}): {fallback_resp.text}"
+                    )
                     all_success = False
         except Exception as exc:
             print(f"⚠️ 텔레그램 전송 오류 (구간 {idx}/{len(parts)}): {exc}")
@@ -431,6 +460,21 @@ def run_pipeline(dry_run: bool = False) -> str:
     """전체 수집 -> 프롬프트 구성 -> AI 리포트 생성 -> 텔레그램 발송 파이프라인을 실행합니다."""
     date_str = get_kst_date_str()
     print(f"🚀 [{date_str}] 텔레그램 AI 금융봇 파이프라인 시작")
+
+    if not dry_run:
+        missing_vars = [
+            name
+            for name, val in [
+                ("GEMINI_API_KEY", GEMINI_API_KEY),
+                ("TELEGRAM_TOKEN", TELEGRAM_TOKEN),
+                ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
+            ]
+            if not val
+        ]
+        if missing_vars:
+            raise ValueError(
+                f"필수 환경변수가 설정되지 않았습니다: {', '.join(missing_vars)}"
+            )
 
     if dry_run:
         print("🧪 [Dry-Run 모드] 샘플 데이터로 로직을 검증합니다.")
@@ -488,7 +532,11 @@ def run_pipeline(dry_run: bool = False) -> str:
         return report
 
     print("4️⃣ 텔레그램 메시지 전송 중...")
-    send_telegram_message(report)
+    if not send_telegram_message(report):
+        raise RuntimeError(
+            "텔레그램 메시지 전송에 실패했습니다. "
+            "TELEGRAM_TOKEN, TELEGRAM_CHAT_ID 및 봇과의 대화 시작(/start) 여부를 확인해 주세요."
+        )
     print("✅ 텔레그램 AI 금융봇 리포트 발송 완료!")
     return report
 
