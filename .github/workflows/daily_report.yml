@@ -2,10 +2,10 @@ name: Daily Finance Report
 
 on:
   schedule:
-    # 화~토 KST 07:00 (UTC 월~금 22:00) — 데일리 모닝 브리핑
-    - cron: '0 22 * * 1-5'
-    # 월요일 KST 07:00 (UTC 일요일 22:00) — 주간 리뷰 & 이번 주 전략
-    - cron: '0 22 * * 0'
+    # 화~토 KST 06:50 트리거 (약 07:00경 도착, UTC 월~금 21:50) — 데일리 모닝 브리핑
+    - cron: '50 21 * * 1-5'
+    # 월요일 KST 06:50 트리거 (약 07:00경 도착, UTC 일요일 21:50) — 주간 리뷰 & 이번 주 전략
+    - cron: '50 21 * * 0'
   workflow_dispatch:
     inputs:
       mode:

@@ -116,8 +116,8 @@ MARKET_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
 
 RATE_TICKERS = {"^TNX", "^IRX", "US10Y", "US2Y"}
 
-# 네이버 뉴스 검색어 (선택적 사용)
-NAVER_NEWS_QUERY = "미국증시 OR 코스피 OR 환율 OR 기준금리 OR 국채금리"
+# 네이버 뉴스 검색어 (네이버 검색 API는 OR 대신 공백 포함 '|' 연산자 사용)
+NAVER_NEWS_QUERY = "미국증시 | 코스피 | 환율 | 기준금리 | 국채금리"
 
 # 검증된 글로벌/국내 RSS 피드: (출처명, URL, 최대 수집 건수, Google News 여부)
 RSS_FEEDS: List[Tuple[str, str, int, bool]] = [
@@ -142,15 +142,21 @@ RSS_FEEDS: List[Tuple[str, str, int, bool]] = [
         True,
     ),
     (
-        "한국경제 금융",
-        "https://www.hankyung.com/feed/finance",
+        "연합뉴스 마켓",
+        "https://www.yna.co.kr/rss/market.xml",
         3,
         False,
     ),
     (
-        "한국경제 경제",
-        "https://www.hankyung.com/feed/economy",
-        3,
+        "연합뉴스 경제",
+        "https://www.yna.co.kr/rss/economy.xml",
+        2,
+        False,
+    ),
+    (
+        "한국경제 금융",
+        "https://www.hankyung.com/feed/finance",
+        2,
         False,
     ),
     (
@@ -158,7 +164,7 @@ RSS_FEEDS: List[Tuple[str, str, int, bool]] = [
         "https://news.google.com/rss/search?q="
         + urllib.parse.quote("기준금리 OR 환율 OR 코스피 OR 미국증시 OR 국채금리 when:1d")
         + "&hl=ko&gl=KR&ceid=KR:ko",
-        3,
+        2,
         True,
     ),
 ]
@@ -500,6 +506,7 @@ def get_rss_news(
                 summary = ""
                 if not is_google_news:
                     raw_desc = clean_html_text(item.findtext("description", default=""))
+                    raw_desc = re.sub(r"^\([^)]{2,20}\)\s*[^=]{1,25}=\s*", "", raw_desc).strip()
                     if raw_desc and _normalize_title_key(raw_desc) != _normalize_title_key(title):
                         summary = _truncate_summary(raw_desc)
 
@@ -676,11 +683,12 @@ def discover_available_gemini_models(api_key: str) -> List[Tuple[str, str]]:
     """현재 API 키로 호출 가능한 텍스트 생성용 Gemini 모델을 조회하고 우선순위 순으로 정렬합니다."""
     discovered: List[Tuple[str, str]] = []
     seen_models: Set[str] = set()
+    headers = {"x-goog-api-key": api_key}
 
     for ver in ["v1beta", "v1"]:
-        list_url = f"https://generativelanguage.googleapis.com/{ver}/models?key={api_key}"
+        list_url = f"https://generativelanguage.googleapis.com/{ver}/models"
         try:
-            resp = requests.get(list_url, timeout=12)
+            resp = requests.get(list_url, headers=headers, timeout=12)
             if resp.status_code != 200:
                 continue
             for item in resp.json().get("models", []):
@@ -728,6 +736,10 @@ def generate_ai_report(prompt: str) -> str:
                 if pair not in attempts:
                     attempts.append(pair)
 
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -743,11 +755,11 @@ def generate_ai_report(prompt: str) -> str:
     for api_ver, model_name in attempts:
         url = (
             f"https://generativelanguage.googleapis.com/{api_ver}/models/"
-            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+            f"{model_name}:generateContent"
         )
         for attempt_idx in range(2):
             try:
-                response = requests.post(url, json=payload, timeout=60)
+                response = requests.post(url, headers=headers, json=payload, timeout=60)
                 if response.status_code in (404, 429):
                     last_error = requests.HTTPError(
                         f"HTTP {response.status_code} for {model_name}", response=response
@@ -769,7 +781,11 @@ def generate_ai_report(prompt: str) -> str:
                     break
 
                 parts = candidates[0].get("content", {}).get("parts", [])
-                text = "".join(part.get("text", "") for part in parts).strip()
+                text = "".join(
+                    part.get("text", "")
+                    for part in parts
+                    if not part.get("thought")
+                ).strip()
                 if text:
                     print(f"✅ Gemini [{api_ver}] '{model_name}' 모델로 AI 리포트 생성 완료!")
                     return text
@@ -880,9 +896,9 @@ def _advance_tag_stack(segment: str, stack: List[str]) -> List[str]:
     return new_stack
 
 
-def _build_split_units(text: str, max_length: int) -> List[str]:
-    """문단(\n\n)과 <tg-spoiler>...</tg-spoiler> 블록을 우선 보존하며 분할 단위를 만듭니다."""
-    units: List[str] = []
+def _build_split_units(text: str, max_length: int) -> List[Tuple[str, str]]:
+    """문단(\n\n)과 <tg-spoiler>...</tg-spoiler> 블록을 우선 보존하며 (텍스트, 앞 구분자) 단위를 만듭니다."""
+    units: List[Tuple[str, str]] = []
     spoiler_re = re.compile(r"(<tg-spoiler>.*?</tg-spoiler>)", re.DOTALL | re.IGNORECASE)
     segments = spoiler_re.split(text)
 
@@ -890,14 +906,15 @@ def _build_split_units(text: str, max_length: int) -> List[str]:
         if not seg:
             continue
         if spoiler_re.fullmatch(seg) and len(seg) <= max_length - 100:
-            units.append(seg)
+            units.append((seg, "\n\n"))
             continue
 
         for para in seg.split("\n\n"):
             if len(para) <= max_length - 100:
-                units.append(para)
+                units.append((para, "\n\n"))
             else:
-                units.extend(para.split("\n"))
+                for line_idx, line in enumerate(para.split("\n")):
+                    units.append((line, "\n\n" if line_idx == 0 else "\n"))
     return units
 
 
@@ -942,24 +959,30 @@ def split_message(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> List[str]
     def _suffix_len(stack: List[str]) -> int:
         return sum(len(f"</{t}>") for t in stack)
 
+    def _has_real_content() -> bool:
+        reopen = "".join(f"<{t}>" for t in open_stack)
+        return bool(current_parts) and (
+            len(current_parts) > 1 or current_parts[0] != reopen
+        )
+
     def _flush_current() -> None:
         nonlocal current_parts, current_len, open_stack
-        if not current_parts:
+        if not _has_real_content():
             return
         body = "".join(current_parts)
         closing = "".join(f"</{t}>" for t in reversed(open_stack))
-        chunks.append((body + closing).strip())
+        candidate = (body + closing).strip()
+        if _strip_html_tags(candidate).strip():
+            chunks.append(candidate)
         reopen = "".join(f"<{t}>" for t in open_stack)
         current_parts = [reopen] if reopen else []
         current_len = len(reopen)
 
-    for unit in units:
+    for unit, unit_sep in units:
         # 단일 유닛 자체가 너무 긴 경우 문자 단위 안전 슬라이싱
         while True:
-            has_real_content = bool(current_parts) and (
-                len(current_parts) > 1 or current_parts[0] != "".join(f"<{t}>" for t in open_stack)
-            )
-            sep = "\n\n" if has_real_content else ""
+            has_content = _has_real_content()
+            sep = unit_sep if has_content else ""
             candidate_stack = _advance_tag_stack(unit, open_stack)
             projected_len = current_len + len(sep) + len(unit) + _suffix_len(candidate_stack)
 
@@ -972,7 +995,7 @@ def split_message(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> List[str]
                 open_stack = candidate_stack
                 break
 
-            if has_real_content:
+            if has_content:
                 _flush_current()
                 continue
 
@@ -1157,12 +1180,12 @@ def _build_sample_report_body(mode: str) -> str:
     if mode == "weekly":
         return (
             "<b>1. ⚡ 지난주 시장 3줄 요약</b>\n"
-            "- 미 국채 10년물 금리(+15bp)와 VIX 상승이 동시에 나타나며 성장주 변동성이 확대됐습니다.\n"
-            "- 장단기 금리차(10Y-2Y)는 +0.13%p 정상 상태를 유지하며 완만한 스티프닝 흐름을 보였습니다.\n"
-            "- 반도체 지수는 견조했으나 고환율·변동성 경계로 국내 증시는 숨고르기를 거쳤습니다.\n\n"
+            "- 미 국채 10년물 금리(-23bp)와 2년물 금리(-19bp)가 동반 하락하는 가운데 VIX가 상승하며 성장주 변동성이 확대됐습니다.\n"
+            "- 장단기 금리차(10Y-2Y)는 +0.29%p(+1.0bp) 정상 상태를 유지하며 완만한 스티프닝 흐름을 보였습니다.\n"
+            "- 반도체 지수는 견조했으나 변동성 경계로 국내 증시는 숨고르기를 거쳤습니다.\n\n"
             "<b>2. 📊 자산군별 주간 흐름 &amp; 매크로 진단</b>\n"
-            "- 금리 상승과 달러 강세(DXY 5D 상승)가 겹치며 안전자산(금)과 위험자산(BTC)이 엇갈렸습니다.\n"
-            "- 반대 시나리오: 유가 급등세가 진정될 경우 장기물 금리 압력이 완화될 여지가 있습니다.\n\n"
+            "- 달러 강세(DXY 5D +0.8%)와 안전자산(금 +2.2%) 강세 속에 비트코인(-3.6%)은 조정을 받았습니다.\n"
+            "- 반대 시나리오: 유가 상승세가 이어질 경우 완화되던 장기물 금리가 다시 반등할 여지가 있습니다.\n\n"
             "<b>3. 🗓️ 이번 주 주목할 이슈 &amp; 관전 포인트</b>\n"
             "- 연준 인사들의 물가·금리 발언 톤, 달러 인덱스 104선 돌파 여부, 국내 수출주 수급 확인.\n\n"
             "<b>4. 🧭 이번 주 포트폴리오 점검 &amp; 리스크 체크</b>\n"
@@ -1172,16 +1195,16 @@ def _build_sample_report_body(mode: str) -> str:
 
     return (
         "<b>1. ⚡ 3줄 핵심 요약</b>\n"
-        "- 미국 증시는 반도체 견조세에도 장기금리(+7.0bp) 및 VIX 상승 부담 속에 혼조 흐름을 보였습니다.\n"
-        "- 10Y-2Y 금리차는 +0.13%p(+3.0bp)로 정상 구간에서 장단기 스프레드가 확대됐습니다.\n"
+        "- 미국 증시는 반도체 견조세 속에 올랐으나 VIX 상승(35.89) 부담이 상존했습니다.\n"
+        "- 미 국채 10년물(-12.0bp)과 2년물(-13.0bp)이 동반 하락하며 10Y-2Y 금리차는 +0.29%p(+1.0bp)를 기록했습니다.\n"
         "- DXY 강세(103.81)에도 원/달러는 1,337원대 흐름으로 전일 코스피 마감 이후 대외 변수를 주시해야 합니다.\n\n"
         "<b>2. 🌍 글로벌 매크로 &amp; 인과관계</b>\n"
-        "- 유가 상승 → 인플레이션 경계 → 미 국채 10년물 상승(4.91%) 및 달러 강세로 이어졌습니다.\n"
-        "- 반대 시나리오: VIX 급등이 경기 둔화 우려로 해석되면 장기금리가 반락할 수 있습니다.\n\n"
+        "- VIX 급등으로 안전자산 선호(국채·금 매수)가 유입되며 미 국채 금리가 하락(4.92%)했습니다.\n"
+        "- 반대 시나리오: 유가 상승(WTI +1.84%)이 인플레이션 경계를 자극하면 금리가 재상승할 수 있습니다.\n\n"
         "<b>3. 🇰🇷 국내 시장 &amp; 자산군별 체크포인트</b>\n"
         "- 필라델피아 반도체 강세는 국내 대형 수출주에 우호적이나, VIX 35대 경계감으로 변동성 관리가 필요합니다.\n\n"
         "<b>4. 📰 오늘의 핵심 뉴스 브리핑</b>\n"
-        "- 유가·금리 변동성 확대 → 투자자 관점: 장기채 vs 단기채 듀레이션 조절 점검\n\n"
+        "- 유가·변동성 확대 → 투자자 관점: 장기채 vs 단기채 듀레이션 조절 점검\n\n"
         "<b>5. 💡 오늘의 투자 인사이트 &amp; 점검 질문</b>\n"
         "- 원/달러 환율 변동성과 달러 인덱스(DXY)의 방향이 엇갈릴 때 내 포트폴리오의 환노출 비중은 적절한가요?\n"
         "<tg-spoiler>체크 포인트: 미국 주식/ETF 보유 비중이 높다면 원화 강세 전환 시 환차손이 발생할 수 있으므로, 원화 자산과 달러 자산의 목표 비율을 미리 정해 두는 것이 좋습니다.</tg-spoiler>"
@@ -1225,7 +1248,7 @@ def run_pipeline(
     else:
         print("1️⃣ 글로벌 및 국내 매크로 마켓 데이터 수집 중...")
         market_summary = get_market_data()
-        print("2️⃣ CNBC · 한국경제 · Google News 최신 기사 수집 중...")
+        print("2️⃣ CNBC · 연합뉴스 · 한국경제 · Google News 최신 기사 수집 중...")
         news_summary = collect_all_news(mode=resolved_mode)
 
     prompt = build_investor_prompt(date_str, market_summary, news_summary, mode=resolved_mode)
