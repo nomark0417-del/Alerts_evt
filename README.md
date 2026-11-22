@@ -18,8 +18,19 @@
 - `TELEGRAM_TOKEN`: 텔레그램 봇 토큰
 - `TELEGRAM_CHAT_ID`: 수신 채팅 ID
 - `GEMINI_API_KEY`: Google AI Studio Gemini API 키
+- `REPORT_SYNC_SECRET`: Cloudflare Worker `/sync-report` 인증용 비밀 키
+- `WORKER_SYNC_URL` *(Variable)*: Cloudflare Worker 동기화 URL (`https://<worker-url>/sync-report`)
 - *(선택)* `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`: 네이버 뉴스 검색 API 키
 - *(선택 Variable)* `GEMINI_MODEL`: 우선 사용할 Gemini 모델 지정
+
+## 양방향 텔레그램 챗봇 (`worker/`, Cloudflare Workers + KV)
+아침 정기 리포트 발송 후 `main.py`가 Cloudflare Worker(`/sync-report`)로 리포트 전문과 지표를 동기화해 KV에 저장하며, 사용자는 같은 텔레그램 채팅방에서 즉시 질문하고 답변을 받을 수 있습니다.
+
+- **지원 명령어**: `/도움말`, `/리포트`(최신 아침 리포트 다시 보기), `/지표`(실시간 증시·금리·환율 조회), `/초기화`(대화 문맥 초기화), 자유 질문(최대 6턴 문맥 + 최신 아침 리포트 기억)
+- **초기 시크릿/Webhook 등록 (1회 실행)**:
+```powershell
+.\worker\setup-secrets.ps1
+```
 
 ## 로컬 테스트 명령어
 ```bash

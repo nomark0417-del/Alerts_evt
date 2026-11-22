@@ -56,6 +56,8 @@ GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
 NAVER_CLIENT_ID = _clean_env("NAVER_CLIENT_ID")
 NAVER_CLIENT_SECRET = _clean_env("NAVER_CLIENT_SECRET")
 GEMINI_MODEL = _clean_env("GEMINI_MODEL")
+WORKER_SYNC_URL = _clean_env("WORKER_SYNC_URL")
+REPORT_SYNC_SECRET = _clean_env("REPORT_SYNC_SECRET")
 
 KST = timezone(timedelta(hours=9))
 
@@ -1121,6 +1123,54 @@ def send_telegram_message(
     return all_success
 
 
+def sync_report_to_worker(
+    date_str: str,
+    mode: str,
+    market_summary: str,
+    news_summary: str,
+    report_html: str,
+) -> bool:
+    """
+    발송한 아침 리포트를 Cloudflare Worker KV(/sync-report)에 동기화해
+    텔레그램 챗봇이 리포트 내용을 기억하고 후속 질문에 답할 수 있게 합니다.
+    """
+    if not WORKER_SYNC_URL or not REPORT_SYNC_SECRET:
+        print("ℹ️ WORKER_SYNC_URL 또는 REPORT_SYNC_SECRET이 없어 Worker 동기화를 건너뜁니다.")
+        return False
+
+    payload = {
+        "date": date_str,
+        "mode": mode,
+        "market_summary": market_summary,
+        "news_summary": news_summary,
+        "report": _strip_html_tags(report_html),
+        "synced_at": datetime.now(KST).isoformat(),
+    }
+    headers = {
+        "X-Report-Sync-Secret": REPORT_SYNC_SECRET,
+        "Content-Type": "application/json",
+    }
+
+    for attempt in range(2):
+        try:
+            resp = requests.post(WORKER_SYNC_URL, json=payload, headers=headers, timeout=15)
+            if resp.status_code >= 500 and attempt == 0:
+                print(f"⏳ Worker 동기화 일시 오류(HTTP {resp.status_code}), 3초 후 재시도...")
+                time.sleep(3)
+                continue
+            resp.raise_for_status()
+            print("✅ Cloudflare Worker에 최신 리포트 동기화 완료!")
+            return True
+        except Exception as exc:
+            if attempt == 0 and isinstance(exc, requests.RequestException):
+                print(f"⏳ Worker 동기화 네트워크 오류, 3초 후 재시도: {exc}")
+                time.sleep(3)
+                continue
+            print(f"⚠️ Cloudflare Worker 리포트 동기화 실패 (리포트 발송에는 영향 없음): {exc}")
+            return False
+    return False
+
+
 # =====================================================================
 # 5. 메인 파이프라인 실행 및 검증 모드 (--dry-run / --fetch-only)
 # =====================================================================
@@ -1290,6 +1340,7 @@ def run_pipeline(
             "TELEGRAM_TOKEN, TELEGRAM_CHAT_ID 및 봇과의 대화 시작(/start) 여부를 확인해 주세요."
         )
     print("✅ 텔레그램 AI 투자·매크로 리포트 발송 완료!")
+    sync_report_to_worker(date_str, resolved_mode, market_summary, news_summary, report)
     return report
 
 
