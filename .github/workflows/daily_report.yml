@@ -2,9 +2,21 @@ name: Daily Finance Report
 
 on:
   schedule:
-    # 한국시간(KST) 아침 7시 = UTC 22:00
-    - cron: '0 22 * * *'
+    # 화~토 KST 07:00 (UTC 월~금 22:00) — 데일리 모닝 브리핑
+    - cron: '0 22 * * 1-5'
+    # 월요일 KST 07:00 (UTC 일요일 22:00) — 주간 리뷰 & 이번 주 전략
+    - cron: '0 22 * * 0'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: '리포트 실행 모드 (auto / daily / weekly)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - daily
+          - weekly
 
 jobs:
   run-report:
@@ -23,4 +35,5 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
-        run: python main.py
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+        run: python main.py --mode "${{ inputs.mode || 'auto' }}"
