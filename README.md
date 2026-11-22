@@ -20,8 +20,15 @@
 - `GEMINI_API_KEY`: Google AI Studio Gemini API 키
 - `REPORT_SYNC_SECRET`: Cloudflare Worker `/sync-report` 인증용 비밀 키
 - `WORKER_SYNC_URL` *(Variable)*: Cloudflare Worker 동기화 URL (`https://<worker-url>/sync-report`)
+- *(선택)* `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`: 아침 리포트를 Gmail로도 동시에 받을 때 사용 (`EMAIL_TO` Variable로 수신 주소 변경 가능)
 - *(선택)* `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`: 네이버 뉴스 검색 API 키
 - *(선택 Variable)* `GEMINI_MODEL`: 우선 사용할 Gemini 모델 지정
+
+## Gmail 동시 발송 설정 (선택)
+Google 2단계 인증 후 [Google 앱 비밀번호](https://myaccount.google.com/apppasswords)에서 16자리 앱 비밀번호를 발급받아 아래 스크립트로 1회 등록하면, 매일 아침 텔레그램과 동일한 리포트를 Gmail HTML 뉴스레터로도 받아볼 수 있습니다.
+```powershell
+.\setup-email-secret.ps1
+```
 
 ## 양방향 텔레그램 챗봇 (`worker/`, Cloudflare Workers + KV)
 아침 정기 리포트 발송 후 `main.py`가 Cloudflare Worker(`/sync-report`)로 리포트 전문과 지표를 동기화해 KV에 저장하며, 사용자는 같은 텔레그램 채팅방에서 즉시 질문하고 답변을 받을 수 있습니다.

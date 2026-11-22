@@ -38,4 +38,7 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           WORKER_SYNC_URL: ${{ vars.WORKER_SYNC_URL }}
           REPORT_SYNC_SECRET: ${{ secrets.REPORT_SYNC_SECRET }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          EMAIL_TO: ${{ vars.EMAIL_TO }}
         run: python main.py --mode "${{ inputs.mode || 'auto' }}"

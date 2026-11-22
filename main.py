@@ -16,11 +16,15 @@ import html
 import io
 import os
 import re
+import smtplib
 import sys
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from email.header import Header
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from typing import Dict, List, Optional, Set, Tuple
 
 import requests
@@ -58,6 +62,9 @@ NAVER_CLIENT_SECRET = _clean_env("NAVER_CLIENT_SECRET")
 GEMINI_MODEL = _clean_env("GEMINI_MODEL")
 WORKER_SYNC_URL = _clean_env("WORKER_SYNC_URL")
 REPORT_SYNC_SECRET = _clean_env("REPORT_SYNC_SECRET")
+GMAIL_ADDRESS = _clean_env("GMAIL_ADDRESS")
+GMAIL_APP_PASSWORD = _clean_env("GMAIL_APP_PASSWORD").replace(" ", "")
+EMAIL_TO = _clean_env("EMAIL_TO")
 
 KST = timezone(timedelta(hours=9))
 
@@ -1171,6 +1178,131 @@ def sync_report_to_worker(
     return False
 
 
+def build_email_html(
+    date_str: str,
+    mode: str,
+    market_summary: str,
+    ai_body_html: str,
+) -> str:
+    """텔레그램과 동일한 리포트를 모바일/PC 메일 클라이언트 호환 HTML 뉴스레터로 변환합니다."""
+    if mode == "weekly":
+        title = f"{html.escape(date_str)} 주간 매크로 리뷰 &amp; 이번 주 투자 전략"
+        badge = "WEEKLY MACRO REVIEW"
+    else:
+        title = f"{html.escape(date_str)} 모닝 매크로 &amp; 투자 브리핑"
+        badge = "DAILY MORNING BRIEFING"
+
+    escaped_market = html.escape(market_summary, quote=False)
+
+    body_html = ai_body_html
+    body_html = re.sub(
+        r"<tg-spoiler>(.*?)</tg-spoiler>",
+        (
+            '<div style="margin:12px 0;padding:12px 14px;background-color:#f0f4ff;'
+            'border-left:4px solid #3b66f5;border-radius:6px;color:#1e293b;">'
+            '<strong style="color:#1e3a8a;">💡 체크 포인트 해설</strong><br>'
+            r"\1</div>"
+        ),
+        body_html,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    body_html = re.sub(
+        r"<code>(.*?)</code>",
+        (
+            '<code style="background-color:#eef2f7;padding:2px 5px;border-radius:4px;'
+            'font-family:Consolas,monospace;font-size:13px;color:#0f172a;">'
+            r"\1</code>"
+        ),
+        body_html,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    body_html = body_html.replace("\n", "<br>\n")
+    body_html = re.sub(r"(<br>\s*)+<div ", "<div ", body_html)
+
+    return f"""<!DOCTYPE html>
+<html lang="ko">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background-color:#f5f7fa;font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;color:#1f2937;">
+  <div style="max-width:680px;margin:20px auto;background-color:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+    <div style="background-color:#111827;color:#ffffff;padding:20px 24px;">
+      <div style="font-size:11px;letter-spacing:1.2px;color:#93c5fd;font-weight:700;">{badge}</div>
+      <h1 style="margin:6px 0 0;font-size:20px;line-height:1.4;color:#ffffff;">📅 {title}</h1>
+    </div>
+    <div style="padding:20px 24px;">
+      <div style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;margin-bottom:20px;">
+        <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">📊 수집된 매크로 지표 요약</div>
+        <div style="white-space:pre-line;font-size:13px;line-height:1.65;color:#334155;font-family:Consolas,'Malgun Gothic',monospace;">{escaped_market}</div>
+      </div>
+      <div style="font-size:15px;line-height:1.75;color:#1f2937;">
+        {body_html}
+      </div>
+    </div>
+    <div style="padding:14px 24px;background-color:#f9fafb;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
+      텔레그램 챗봇과 동일한 리포트가 발송되었습니다. 후속 질문은 텔레그램 채팅방에서 바로 이어서 물어보실 수 있습니다.
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+def send_email_report(
+    date_str: str,
+    mode: str,
+    market_summary: str,
+    ai_body_html: str,
+    plain_report: str,
+) -> bool:
+    """
+    Gmail SMTP SSL(465)로 HTML + 일반 텍스트 리포트를 발송합니다.
+    이메일 설정이 없거나 전송에 실패해도 텔레그램/Worker 파이프라인은 실패시키지 않습니다.
+    """
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        print("ℹ️ GMAIL_ADDRESS 또는 GMAIL_APP_PASSWORD가 없어 이메일 발송을 건너뜁니다.")
+        return False
+
+    recipients = [
+        addr.strip()
+        for addr in (EMAIL_TO or GMAIL_ADDRESS).split(",")
+        if addr.strip()
+    ]
+    if not recipients:
+        print("ℹ️ 수신 이메일 주소가 비어 있어 이메일 발송을 건너뜁니다.")
+        return False
+
+    subject = (
+        f"[주간 매크로 리뷰 & 투자 전략] {date_str}"
+        if mode == "weekly"
+        else f"[모닝 매크로 & 투자 브리핑] {date_str}"
+    )
+    email_html = build_email_html(date_str, mode, market_summary, ai_body_html)
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = str(Header(subject, "utf-8"))
+    msg["From"] = GMAIL_ADDRESS
+    msg["To"] = ", ".join(recipients)
+    msg.attach(MIMEText(plain_report, "plain", "utf-8"))
+    msg.attach(MIMEText(email_html, "html", "utf-8"))
+
+    for attempt in range(2):
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+                server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+                server.sendmail(GMAIL_ADDRESS, recipients, msg.as_string())
+            print(f"✅ Gmail 리포트 발송 완료! (수신: {', '.join(recipients)})")
+            return True
+        except smtplib.SMTPAuthenticationError as exc:
+            print(f"⚠️ Gmail 인증 실패 (앱 비밀번호 16자리를 확인하세요): {exc}")
+            return False
+        except (smtplib.SMTPException, OSError) as exc:
+            if attempt == 0:
+                print(f"⏳ Gmail 전송 일시 오류, 3초 후 재시도: {exc}")
+                time.sleep(3)
+                continue
+            print(f"⚠️ 이메일 발송 실패 (텔레그램 발송에는 영향 없음): {exc}")
+            return False
+    return False
+
+
 # =====================================================================
 # 5. 메인 파이프라인 실행 및 검증 모드 (--dry-run / --fetch-only)
 # =====================================================================
@@ -1326,11 +1458,16 @@ def run_pipeline(
         print("3️⃣ Google Gemini AI 분석 리포트 생성 중...")
         ai_body = generate_ai_report(prompt)
 
-    report = sanitize_telegram_html(header + ai_body)
+    sanitized_ai_body = sanitize_telegram_html(ai_body)
+    report = sanitize_telegram_html(header + sanitized_ai_body)
 
     if dry_run:
         chunks = split_message(report, max_length=TELEGRAM_MAX_LENGTH)
-        print(f"✅ [Dry-Run 완료] 생성 길이: {len(report)}자 (분할: {len(chunks)}개)")
+        email_html = build_email_html(date_str, resolved_mode, market_summary, sanitized_ai_body)
+        print(
+            f"✅ [Dry-Run 완료] 생성 길이: {len(report)}자 (분할: {len(chunks)}개, "
+            f"이메일 HTML: {len(email_html)}자)"
+        )
         return report
 
     print("4️⃣ 텔레그램 메시지 전송 중...")
@@ -1341,6 +1478,13 @@ def run_pipeline(
         )
     print("✅ 텔레그램 AI 투자·매크로 리포트 발송 완료!")
     sync_report_to_worker(date_str, resolved_mode, market_summary, news_summary, report)
+    send_email_report(
+        date_str,
+        resolved_mode,
+        market_summary,
+        sanitized_ai_body,
+        _strip_html_tags(report),
+    )
     return report
 
 
