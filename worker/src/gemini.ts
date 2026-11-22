@@ -55,7 +55,7 @@ export function buildChatSystemPrompt(latestReport: StoredReport | null): string
    - 오직 <b>, <i>, <code>, <tg-spoiler> 태그만 사용하세요.
    - 마크다운(**, ##, *, _, \`)은 절대 사용하지 마세요.
    - 특수기호 &, <, > 는 HTML 태그 외에는 &amp;, &lt;, &gt; 로 쓰거나 →, ·, vs 로 대체하세요.
-4. 간결성: 기본 400~1,000자 내외로 모바일에서 읽기 좋게 핵심만 답하세요. 사용자가 자세히 설명해 달라고 요청한 경우에만 길게 답하세요.`;
+4. 깊이 있는 답변: 분량을 인위적으로 줄이지 말고, 질문의 맥락에 맞춰 핵심 근거와 매크로 인과관계를 충분히 깊이 있게 설명하세요. 단, 불필요한 반복은 피하고 문단과 굵게(<b>)를 활용해 모바일에서도 읽기 좋게 구성하세요.`;
 
   if (!latestReport) {
     return `${baseRules}
@@ -77,7 +77,7 @@ ${truncateText(latestReport.market_summary, 1800)}
 ${truncateText(latestReport.news_summary, 2200)}
 
 [아침 리포트 전문]
-${truncateText(latestReport.report, 5000)}`;
+${truncateText(latestReport.report, 12000)}`;
 }
 
 function scoreGeminiModel(name: string): number {
