@@ -745,7 +745,7 @@ def generate_ai_report(prompt: str) -> str:
         "generationConfig": {
             "temperature": 0.4,
             "topP": 0.9,
-            "maxOutputTokens": 4096,
+            "maxOutputTokens": 16384,
         },
     }
 
@@ -780,6 +780,7 @@ def generate_ai_report(prompt: str) -> str:
                 if not candidates:
                     break
 
+                finish_reason = candidates[0].get("finishReason", "UNKNOWN")
                 parts = candidates[0].get("content", {}).get("parts", [])
                 text = "".join(
                     part.get("text", "")
@@ -787,7 +788,12 @@ def generate_ai_report(prompt: str) -> str:
                     if not part.get("thought")
                 ).strip()
                 if text:
-                    print(f"✅ Gemini [{api_ver}] '{model_name}' 모델로 AI 리포트 생성 완료!")
+                    print(
+                        f"✅ Gemini [{api_ver}] '{model_name}' 모델로 AI 리포트 생성 완료! "
+                        f"(finishReason={finish_reason}, 본문={len(text)}자)"
+                    )
+                    if finish_reason == "MAX_TOKENS":
+                        print("⚠️ Gemini 출력이 maxOutputTokens 한도에 도달해 일부가 잘렸을 수 있습니다.")
                     return text
                 break
             except (requests.Timeout, requests.ConnectionError) as exc:
@@ -1040,6 +1046,7 @@ def send_telegram_message(
         print("⚠️ 전송할 메시지 본문이 비어 있습니다.")
         return False
 
+    print(f"📨 텔레그램 전송 준비: 총 {len(text)}자 / {len(parts)}개 메시지 분할")
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     backoff_seconds = (2, 5)
     all_success = True
@@ -1090,6 +1097,7 @@ def send_telegram_message(
 
                 if response.status_code == 200:
                     chunk_sent = True
+                    print(f"  ✓ 구간 {idx}/{len(parts)} 전송 완료 ({len(part)}자)")
                 else:
                     print(
                         f"⚠️ 구간 {idx}/{len(parts)} 전송 실패 "
