@@ -2,12 +2,23 @@ import type { AppEnv, ChatTurn, StoredReport } from "./types.js";
 
 const WORKING_MODEL_KEY = "working_gemini_model";
 const WORKING_MODEL_TTL_SECONDS = 21600; // 6 hours
-const STATIC_MODEL_CANDIDATES = [
-  "gemini-flash-latest",
-  "gemini-3.6-flash",
-  "gemini-2.5-flash",
-  "gemini-2.0-flash",
-  "gemini-flash-lite-latest",
+
+interface ModelAttempt {
+  model: string;
+  disableThinking: boolean;
+  timeoutMs: number;
+}
+
+interface CachedModelConfig {
+  model: string;
+  disableThinking: boolean;
+}
+
+const STATIC_MODEL_ATTEMPTS: ModelAttempt[] = [
+  { model: "gemini-3.6-flash", disableThinking: true, timeoutMs: 12000 },
+  { model: "gemini-flash-lite-latest", disableThinking: false, timeoutMs: 20000 },
+  { model: "gemini-3.6-flash", disableThinking: false, timeoutMs: 25000 },
+  { model: "gemini-flash-latest", disableThinking: false, timeoutMs: 20000 },
 ];
 
 const EXCLUDED_MODEL_KEYWORDS = [
@@ -130,11 +141,21 @@ interface GeminiResponse {
 
 async function callGeminiModel(
   apiKey: string,
-  modelName: string,
+  attempt: ModelAttempt,
   systemInstruction: string,
   contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>,
 ): Promise<string | null> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+  const startedAt = Date.now();
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${attempt.model}:generateContent`;
+  const generationConfig: Record<string, unknown> = {
+    temperature: 0.4,
+    topP: 0.9,
+    maxOutputTokens: 4096,
+  };
+  if (attempt.disableThinking) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
   const resp = await fetch(url, {
     method: "POST",
     headers: {
@@ -146,18 +167,20 @@ async function callGeminiModel(
         parts: [{ text: systemInstruction }],
       },
       contents,
-      generationConfig: {
-        temperature: 0.4,
-        topP: 0.9,
-        maxOutputTokens: 4096,
-      },
+      generationConfig,
     }),
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(attempt.timeoutMs),
   });
 
   if (!resp.ok) {
     console.log(
-      JSON.stringify({ message: "gemini_model_skipped", model: modelName, status: resp.status }),
+      JSON.stringify({
+        message: "gemini_model_skipped",
+        model: attempt.model,
+        disable_thinking: attempt.disableThinking,
+        status: resp.status,
+        elapsed_ms: Date.now() - startedAt,
+      }),
     );
     return null;
   }
@@ -170,10 +193,45 @@ async function callGeminiModel(
     .join("")
     .trim();
 
-  return text || null;
+  if (!text) {
+    return null;
+  }
+
+  console.log(
+    JSON.stringify({
+      message: "gemini_reply_ok",
+      model: attempt.model,
+      disable_thinking: attempt.disableThinking,
+      elapsed_ms: Date.now() - startedAt,
+      reply_len: text.length,
+    }),
+  );
+  return text;
 }
 
-/** Generate multi-turn Gemini reply using KV model cache and fast candidate fallback. */
+function parseCachedModel(raw: string | null): CachedModelConfig | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Partial<CachedModelConfig>;
+    if (typeof parsed.model === "string" && parsed.model.trim()) {
+      return {
+        model: parsed.model.trim(),
+        disableThinking: Boolean(parsed.disableThinking),
+      };
+    }
+  } catch {
+    return { model: trimmed, disableThinking: false };
+  }
+  return null;
+}
+
+/** Generate multi-turn Gemini reply using KV model cache and fast non-thinking/lite fallback. */
 export async function generateChatReply(
   env: AppEnv,
   systemInstruction: string,
@@ -196,24 +254,45 @@ export async function generateChatReply(
     },
   ];
 
-  const cachedModel = (await env.REPORT_KV.get(WORKING_MODEL_KEY))?.trim() ?? "";
+  const cached = parseCachedModel(await env.REPORT_KV.get(WORKING_MODEL_KEY));
   const explicitModel = (env.GEMINI_MODEL ?? "").trim();
 
-  const candidates: string[] = [];
-  for (const model of [cachedModel, explicitModel, ...STATIC_MODEL_CANDIDATES]) {
-    if (model && !candidates.includes(model)) {
-      candidates.push(model);
+  const attempts: ModelAttempt[] = [];
+  const seenKeys = new Set<string>();
+  const addAttempt = (attempt: ModelAttempt) => {
+    const key = `${attempt.model}:${attempt.disableThinking}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      attempts.push(attempt);
     }
+  };
+
+  if (cached) {
+    addAttempt({ model: cached.model, disableThinking: cached.disableThinking, timeoutMs: 20000 });
+  }
+  if (explicitModel) {
+    addAttempt({ model: explicitModel, disableThinking: false, timeoutMs: 20000 });
+  }
+  for (const item of STATIC_MODEL_ATTEMPTS) {
+    addAttempt(item);
   }
 
-  const tryModels = async (list: string[]): Promise<string | null> => {
-    for (const modelName of list) {
+  const tryAttempts = async (list: ModelAttempt[]): Promise<string | null> => {
+    for (const attempt of list) {
+      const startedAt = Date.now();
       try {
-        const reply = await callGeminiModel(apiKey, modelName, systemInstruction, contents);
+        const reply = await callGeminiModel(apiKey, attempt, systemInstruction, contents);
         if (reply) {
-          console.log(JSON.stringify({ message: "gemini_reply_ok", model: modelName }));
-          if (modelName !== cachedModel) {
-            await env.REPORT_KV.put(WORKING_MODEL_KEY, modelName, {
+          const sameAsCached =
+            cached &&
+            cached.model === attempt.model &&
+            cached.disableThinking === attempt.disableThinking;
+          if (!sameAsCached) {
+            const payload: CachedModelConfig = {
+              model: attempt.model,
+              disableThinking: attempt.disableThinking,
+            };
+            await env.REPORT_KV.put(WORKING_MODEL_KEY, JSON.stringify(payload), {
               expirationTtl: WORKING_MODEL_TTL_SECONDS,
             }).catch(() => undefined);
           }
@@ -223,7 +302,9 @@ export async function generateChatReply(
         console.log(
           JSON.stringify({
             message: "gemini_model_error",
-            model: modelName,
+            model: attempt.model,
+            disable_thinking: attempt.disableThinking,
+            elapsed_ms: Date.now() - startedAt,
             error: err instanceof Error ? err.message : String(err),
           }),
         );
@@ -232,16 +313,17 @@ export async function generateChatReply(
     return null;
   };
 
-  const primaryReply = await tryModels(candidates);
+  const primaryReply = await tryAttempts(attempts);
   if (primaryReply) {
     return primaryReply;
   }
 
-  const discovered = (await discoverFallbackModels(apiKey)).filter(
-    (m) => !candidates.includes(m),
-  );
+  const discovered = (await discoverFallbackModels(apiKey))
+    .map((model) => ({ model, disableThinking: false, timeoutMs: 20000 }))
+    .filter((item) => !seenKeys.has(`${item.model}:${item.disableThinking}`));
+
   if (discovered.length > 0) {
-    const fallbackReply = await tryModels(discovered.slice(0, 5));
+    const fallbackReply = await tryAttempts(discovered.slice(0, 5));
     if (fallbackReply) {
       return fallbackReply;
     }

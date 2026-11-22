@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { generateChatReply } from "../src/gemini.js";
 import worker from "../src/index.js";
 import { verifySecret } from "../src/security.js";
 import { sanitizeTelegramHtml, splitMessage, stripHtmlTags } from "../src/telegram.js";
@@ -181,8 +182,8 @@ describe("worker routes", () => {
     );
     expect(badWebhook.status).toBe(401);
 
-    // 2. Unauthorized chat ID -> 200 OK but ignored (no background work)
-    const otherChatCtx = createMockContext();
+    // 2. Unauthorized chat ID -> 200 OK and sends zero Telegram replies
+    const callsBeforeIgnored = sentPayloads.length;
     const otherChatResp = await worker.fetch(
       new Request("https://bot.test/webhook", {
         method: "POST",
@@ -201,13 +202,12 @@ describe("worker routes", () => {
         }),
       }),
       env,
-      otherChatCtx.ctx,
+      createMockContext().ctx,
     );
     expect(otherChatResp.status).toBe(200);
-    expect(otherChatCtx.pending.length).toBe(0);
+    expect(sentPayloads.length).toBe(callsBeforeIgnored);
 
-    // 3. Authorized chat ID requesting /리포트 -> replies with stored morning report
-    const ownerCtx = createMockContext();
+    // 3. Authorized chat ID requesting /리포트 -> replies before fetch resolves
     const ownerResp = await worker.fetch(
       new Request("https://bot.test/webhook", {
         method: "POST",
@@ -226,14 +226,57 @@ describe("worker routes", () => {
         }),
       }),
       env,
-      ownerCtx.ctx,
+      createMockContext().ctx,
     );
     expect(ownerResp.status).toBe(200);
-    expect(ownerCtx.pending.length).toBe(1);
-    await Promise.all(ownerCtx.pending);
 
     const msgCall = sentPayloads.find((p) => p.url.endsWith("/sendMessage"));
     expect(msgCall).toBeDefined();
     expect(String(msgCall!.body.text)).toContain("아침 리포트 테스트 본문 &amp; S&amp;P 500");
+  });
+});
+
+describe("generateChatReply", () => {
+  it("falls back to next candidate and caches working model config in KV", async () => {
+    const env = createMockEnv();
+    const calledModels: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      calledModels.push({ url, body });
+
+      // Simulate first attempt (gemini-3.6-flash no-thinking) returning 400
+      if (calledModels.length === 1) {
+        return new Response(JSON.stringify({ error: "unsupported thinkingBudget" }), { status: 400 });
+      }
+      // Second attempt (gemini-flash-lite-latest) succeeds
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { thought: true, text: "internal reasoning" },
+                  { text: "<b>답변</b> 테스트 완료" },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const reply = await generateChatReply(env, "system", [], "안녕?");
+    expect(reply).toBe("<b>답변</b> 테스트 완료");
+    expect(calledModels[0].url).toContain("gemini-3.6-flash:generateContent");
+    expect(calledModels[1].url).toContain("gemini-flash-lite-latest:generateContent");
+
+    const cachedRaw = await env.REPORT_KV.get("working_gemini_model");
+    expect(JSON.parse(String(cachedRaw))).toEqual({
+      model: "gemini-flash-lite-latest",
+      disableThinking: false,
+    });
   });
 });

@@ -257,7 +257,7 @@ export default {
           return new Response("OK", { status: 200 });
         }
 
-        ctx.waitUntil(handleTelegramUpdate(update, env));
+        await handleTelegramUpdate(update, env);
         return new Response("OK", { status: 200 });
       }
 
