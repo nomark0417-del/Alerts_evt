@@ -344,30 +344,50 @@ def format_market_metric(
 
 def _format_ratio_signal(
     label: str,
-    num_stats: Optional[Dict[str, Optional[float]]],
-    den_stats: Optional[Dict[str, Optional[float]]],
+    num_stats: Optional[Dict[str, object]],
+    den_stats: Optional[Dict[str, object]],
     pos_tag: str,
     neg_tag: str,
 ) -> Optional[str]:
-    """두 자산 가격의 비율 변화(1D/5D)로 크로스-애셋 상대강도 시그널을 계산합니다."""
+    """두 자산 가격의 비율 변화(1D/5D)로 크로스-애셋 상대강도 시그널을 계산합니다. 기준일이 다르면 오비교를 방지합니다."""
     if not num_stats or not den_stats:
         return None
-    n_curr, n_prev = num_stats.get("current"), num_stats.get("previous")
-    d_curr, d_prev = den_stats.get("current"), den_stats.get("previous")
-    if not (n_curr and n_prev and d_curr and d_prev):
+    n_date = num_stats.get("bar_date")
+    d_date = den_stats.get("bar_date")
+    if isinstance(n_date, date) and isinstance(d_date, date) and n_date != d_date:
+        return (
+            f"- 📐 {label}: 기준일 불일치"
+            f"({n_date.strftime('%m/%d')} vs {d_date.strftime('%m/%d')})로 1D 비교 보류"
+        )
+
+    n_curr = num_stats.get("current")
+    n_prev = num_stats.get("previous")
+    d_curr = den_stats.get("current")
+    d_prev = den_stats.get("previous")
+    if not (
+        isinstance(n_curr, (int, float))
+        and isinstance(n_prev, (int, float))
+        and isinstance(d_curr, (int, float))
+        and isinstance(d_prev, (int, float))
+        and n_curr
+        and n_prev
+        and d_curr
+        and d_prev
+    ):
         return None
 
-    r_curr = n_curr / d_curr
-    r_prev = n_prev / d_prev
+    r_curr = float(n_curr) / float(d_curr)
+    r_prev = float(n_prev) / float(d_prev)
     if r_prev == 0:
         return None
     pct_1d = ((r_curr - r_prev) / r_prev) * 100
     sign_1d = "+" if pct_1d > 0 else ""
 
     parts = [f"1D {sign_1d}{pct_1d:.2f}%"]
-    n_5d, d_5d = num_stats.get("prev_5d"), den_stats.get("prev_5d")
-    if n_5d and d_5d:
-        r_5d = n_5d / d_5d
+    n_5d = num_stats.get("prev_5d")
+    d_5d = den_stats.get("prev_5d")
+    if isinstance(n_5d, (int, float)) and isinstance(d_5d, (int, float)) and n_5d and d_5d:
+        r_5d = float(n_5d) / float(d_5d)
         if r_5d != 0:
             pct_5d = ((r_curr - r_5d) / r_5d) * 100
             sign_5d = "+" if pct_5d > 0 else ""
@@ -461,12 +481,39 @@ def _expected_us_close_date(now_utc: Optional[datetime] = None) -> date:
     return now_et.date() - timedelta(days=weekday - 4)
 
 
-def _format_yfinance_as_of(ticker: str, last_index_dt: datetime, now_utc: datetime) -> str:
+def _extract_regular_market_point(
+    ticker_obj: object,
+    fallback_tz: timezone,
+) -> Tuple[Optional[date], Optional[float]]:
+    """yfinance history_metadata에서 일봉 반영 전 최신 정규장 종가(regularMarketPrice/Time)를 추출합니다."""
+    try:
+        meta = ticker_obj.get_history_metadata()  # type: ignore[attr-defined]
+        if not hasattr(meta, "get"):
+            return None, None
+        reg_price = meta.get("regularMarketPrice")
+        reg_time = meta.get("regularMarketTime")
+        if reg_price is None or reg_time is None:
+            return None, None
+        price_val = float(reg_price)
+        if price_val <= 0:
+            return None, None
+
+        if isinstance(reg_time, datetime):
+            reg_dt = reg_time
+        elif isinstance(reg_time, (int, float)):
+            reg_dt = datetime.fromtimestamp(float(reg_time), timezone.utc).astimezone(fallback_tz)
+        else:
+            return None, None
+        return reg_dt.date(), price_val
+    except Exception:
+        return None, None
+
+
+def _format_yfinance_as_of(ticker: str, bar_date: date, now_utc: datetime) -> str:
     """티커 성격(정규장 지수 vs 24시간 실시간)과 장 마감 여부에 맞춰 기준 시점 라벨을 생성합니다."""
     if ticker in CONTINUOUS_TICKERS:
         return f"KST {now_utc.astimezone(KST).strftime('%m/%d %H:%M')} 실시간"
 
-    bar_date = last_index_dt.date()
     date_label = bar_date.strftime("%m/%d")
 
     if ticker in US_EQUITY_TICKERS:
@@ -498,25 +545,40 @@ def _format_yfinance_as_of(ticker: str, last_index_dt: datetime, now_utc: dateti
 def _fetch_yfinance_metric(
     name: str,
     ticker: str,
-) -> Tuple[str, Optional[Dict[str, Optional[float]]]]:
+) -> Tuple[str, Optional[Dict[str, object]]]:
     """단일 Yahoo Finance 티커의 1년 시계열을 수집해 1D/5D/1M/200MA/52W 위치 및 요약 수치를 반환합니다."""
     try:
-        hist = yf.Ticker(ticker).history(period="1y")
+        tk = yf.Ticker(ticker)
+        hist = tk.history(period="1y")
         closes = hist["Close"].dropna()
         now_utc = datetime.now(timezone.utc)
-        if len(closes) >= 2:
-            current = float(closes.iloc[-1])
-            previous = float(closes.iloc[-2])
-            prev_5d = float(closes.iloc[-6]) if len(closes) >= 6 else None
-            prev_20d = float(closes.iloc[-21]) if len(closes) >= 21 else None
-            ma_200 = float(closes.iloc[-200:].mean()) if len(closes) >= 180 else None
-            high_52w = float(closes.max()) if len(closes) >= 60 else None
+
+        values = [float(v) for v in closes.tolist()]
+        last_bar_date: Optional[date] = closes.index[-1].date() if len(closes) >= 1 else None
+
+        # 미국 정규장 ETF/지수는 장 마감 직후 일봉(history)에 당일 종가가 늦게 붙는 경우가 있어
+        # 동일 응답의 history_metadata(regularMarketPrice/Time)가 더 최신이면 당일 종가를 보정합니다.
+        if ticker in US_EQUITY_TICKERS and last_bar_date is not None:
+            reg_date, reg_price = _extract_regular_market_point(tk, US_EASTERN)
+            if reg_date is not None and reg_price is not None and reg_date > last_bar_date:
+                values.append(reg_price)
+                last_bar_date = reg_date
+
+        if len(values) >= 2 and last_bar_date is not None:
+            current = values[-1]
+            previous = values[-2]
+            prev_5d = values[-6] if len(values) >= 6 else None
+            prev_20d = values[-21] if len(values) >= 21 else None
+            ma_200 = (sum(values[-200:]) / 200.0) if len(values) >= 200 else (
+                (sum(values) / len(values)) if len(values) >= 180 else None
+            )
+            high_52w = max(values) if len(values) >= 60 else None
             pct_rank_1y = (
-                (float((closes <= current).sum()) / len(closes)) * 100
-                if (ticker in VOLATILITY_TICKERS and len(closes) >= 60)
+                (sum(1 for v in values if v <= current) / len(values)) * 100.0
+                if (ticker in VOLATILITY_TICKERS and len(values) >= 60)
                 else None
             )
-            as_of = _format_yfinance_as_of(ticker, closes.index[-1], now_utc)
+            as_of = _format_yfinance_as_of(ticker, last_bar_date, now_utc)
             line = format_market_metric(
                 name,
                 ticker,
@@ -529,10 +591,15 @@ def _fetch_yfinance_metric(
                 high_52w=high_52w,
                 pct_rank_1y=pct_rank_1y,
             )
-            return line, {"current": current, "previous": previous, "prev_5d": prev_5d}
-        if len(closes) == 1:
-            current = float(closes.iloc[-1])
-            as_of = _format_yfinance_as_of(ticker, closes.index[-1], now_utc)
+            return line, {
+                "current": current,
+                "previous": previous,
+                "prev_5d": prev_5d,
+                "bar_date": last_bar_date,
+            }
+        if len(values) == 1 and last_bar_date is not None:
+            current = values[-1]
+            as_of = _format_yfinance_as_of(ticker, last_bar_date, now_utc)
             val_str = f"{current:.2f}%" if ticker in RATE_TICKERS else f"{current:,.2f}"
             return f"- {name}: {val_str} (전일 비교 데이터 부족) [{as_of}]", None
         return f"- {name}: 데이터 수신 없음", None
@@ -574,7 +641,7 @@ def _build_rates_section(extra_tickers: Optional[List[Tuple[str, str]]] = None) 
             lines.append(tnx_line)
     else:
         # Yahoo Finance 폴백 (^TNX 10년물 & ^IRX 3개월물)
-        rate_stats: Dict[str, Dict[str, Optional[float]]] = {}
+        rate_stats: Dict[str, Dict[str, object]] = {}
         for label, ticker in [("🇺🇸 미 국채 10년물", "^TNX"), ("🇺🇸 미 국채 3개월물", "^IRX")]:
             line, stats = _fetch_yfinance_metric(label, ticker)
             lines.append(line)
@@ -582,16 +649,21 @@ def _build_rates_section(extra_tickers: Optional[List[Tuple[str, str]]] = None) 
                 rate_stats[ticker] = stats
 
         if "^TNX" in rate_stats and "^IRX" in rate_stats:
-            tnx_curr = rate_stats["^TNX"]["current"]
-            tnx_prev = rate_stats["^TNX"]["previous"]
-            irx_curr = rate_stats["^IRX"]["current"]
-            irx_prev = rate_stats["^IRX"]["previous"]
-            if tnx_curr and tnx_prev and irx_curr and irx_prev:
+            tnx_curr = rate_stats["^TNX"].get("current")
+            tnx_prev = rate_stats["^TNX"].get("previous")
+            irx_curr = rate_stats["^IRX"].get("current")
+            irx_prev = rate_stats["^IRX"].get("previous")
+            if (
+                isinstance(tnx_curr, (int, float))
+                and isinstance(tnx_prev, (int, float))
+                and isinstance(irx_curr, (int, float))
+                and isinstance(irx_prev, (int, float))
+            ):
                 spread_line = format_yield_spread(
-                    tnx_curr,
-                    tnx_prev,
-                    irx_curr,
-                    irx_prev,
+                    float(tnx_curr),
+                    float(tnx_prev),
+                    float(irx_curr),
+                    float(irx_prev),
                     label="10Y-3M 금리차",
                 )
                 if spread_line:
@@ -613,7 +685,7 @@ def get_market_data() -> str:
     sections: List[str] = [
         f"⏱️ 수집 기준: {now_kst_str} (증시·국채·크레딧=정규장 마감, 외환·선물·BTC=실시간)"
     ]
-    stats_by_ticker: Dict[str, Optional[Dict[str, Optional[float]]]] = {}
+    stats_by_ticker: Dict[str, Optional[Dict[str, object]]] = {}
 
     for group_title, tickers in MARKET_GROUPS:
         if group_title == "[금리 & 변동성]":
