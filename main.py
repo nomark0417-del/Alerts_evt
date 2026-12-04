@@ -21,11 +21,16 @@ import sys
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Dict, List, Optional, Set, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None  # type: ignore[assignment]
 
 import requests
 
@@ -67,6 +72,7 @@ GMAIL_APP_PASSWORD = _clean_env("GMAIL_APP_PASSWORD").replace(" ", "")
 EMAIL_TO = _clean_env("EMAIL_TO")
 
 KST = timezone(timedelta(hours=9))
+US_EASTERN = ZoneInfo("America/New_York") if ZoneInfo is not None else timezone(timedelta(hours=-5))
 
 # 탐색 실패 시 사용할 예비 Gemini 모델 목록
 DEFAULT_GEMINI_MODELS: List[str] = [
@@ -124,6 +130,8 @@ MARKET_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
 ]
 
 RATE_TICKERS = {"^TNX", "^IRX", "US10Y", "US2Y"}
+CONTINUOUS_TICKERS = {"DX-Y.NYB", "KRW=X", "CL=F", "GC=F", "BTC-USD"}
+US_EQUITY_TICKERS = {"^GSPC", "^IXIC", "^SOX", "^VIX"}
 
 # 네이버 뉴스 검색어 (네이버 검색 API는 OR 대신 공백 포함 '|' 연산자 사용)
 NAVER_NEWS_QUERY = "미국증시 | 코스피 | 환율 | 기준금리 | 국채금리"
@@ -267,7 +275,7 @@ def _fetch_treasury_csv_year(year: int) -> List[Tuple[datetime, float, float]]:
     return rows
 
 
-def get_us_treasury_yields() -> Optional[Dict[str, List[Tuple[str, float]]]]:
+def get_us_treasury_yields() -> Optional[Dict[str, List[Tuple[date, float]]]]:
     """미 재무부 공식 CSV에서 10년물·2년물 금리 시계열(시간 오름차순)을 조회합니다."""
     current_year = datetime.now(KST).year
     try:
@@ -285,12 +293,59 @@ def get_us_treasury_yields() -> Optional[Dict[str, List[Tuple[str, float]]]]:
             return None
 
         return {
-            "US10Y": [(dt.strftime("%m/%d"), vals[0]) for dt, vals in ordered],
-            "US2Y": [(dt.strftime("%m/%d"), vals[1]) for dt, vals in ordered],
+            "US10Y": [(dt.date(), vals[0]) for dt, vals in ordered],
+            "US2Y": [(dt.date(), vals[1]) for dt, vals in ordered],
         }
     except Exception as exc:
         print(f"ℹ️ 미 재무부 공식 국채금리 조회 실패 (Yahoo 폴백 사용): {exc}")
         return None
+
+
+def _expected_us_close_date(now_utc: Optional[datetime] = None) -> date:
+    """미국 동부시간(ET) 기준으로 기대되는 가장 최근 미국 정규장 마감일을 반환합니다."""
+    ref = now_utc or datetime.now(timezone.utc)
+    now_et = ref.astimezone(US_EASTERN)
+    weekday = now_et.weekday()
+    if weekday < 5:
+        if now_et.hour >= 16:
+            return now_et.date()
+        delta = 3 if weekday == 0 else 1
+        return now_et.date() - timedelta(days=delta)
+    return now_et.date() - timedelta(days=weekday - 4)
+
+
+def _format_yfinance_as_of(ticker: str, last_index_dt: datetime, now_utc: datetime) -> str:
+    """티커 성격(정규장 지수 vs 24시간 실시간)과 장 마감 여부에 맞춰 기준 시점 라벨을 생성합니다."""
+    if ticker in CONTINUOUS_TICKERS:
+        return f"KST {now_utc.astimezone(KST).strftime('%m/%d %H:%M')} 실시간"
+
+    bar_date = last_index_dt.date()
+    date_label = bar_date.strftime("%m/%d")
+
+    if ticker in US_EQUITY_TICKERS:
+        now_et = now_utc.astimezone(US_EASTERN)
+        is_us_open = (
+            now_et.weekday() < 5
+            and ((now_et.hour == 9 and now_et.minute >= 30) or (10 <= now_et.hour < 16))
+        )
+        if is_us_open and bar_date == now_et.date():
+            return f"{date_label} 장중"
+        expected_us = _expected_us_close_date(now_utc)
+        if bar_date < expected_us:
+            return f"{date_label} 종가·직전거래일"
+        return f"{date_label} 종가"
+
+    if ticker == "^KS11":
+        now_kst = now_utc.astimezone(KST)
+        is_kr_open = (
+            now_kst.weekday() < 5
+            and ((now_kst.hour == 9) or (10 <= now_kst.hour < 15) or (now_kst.hour == 15 and now_kst.minute < 35))
+        )
+        if is_kr_open and bar_date == now_kst.date():
+            return f"{date_label} 장중"
+        return f"{date_label} 종가"
+
+    return f"{date_label} 마감"
 
 
 def _fetch_yfinance_metric(
@@ -301,18 +356,19 @@ def _fetch_yfinance_metric(
     try:
         hist = yf.Ticker(ticker).history(period="10d")
         closes = hist["Close"].dropna()
+        now_utc = datetime.now(timezone.utc)
         if len(closes) >= 2:
             current = float(closes.iloc[-1])
             previous = float(closes.iloc[-2])
             prev_5d = float(closes.iloc[-6]) if len(closes) >= 6 else None
-            as_of = closes.index[-1].strftime("%m/%d")
+            as_of = _format_yfinance_as_of(ticker, closes.index[-1], now_utc)
             return (
                 format_market_metric(name, ticker, current, previous, prev_5d, as_of),
                 (current, previous),
             )
         if len(closes) == 1:
             current = float(closes.iloc[-1])
-            as_of = closes.index[-1].strftime("%m/%d")
+            as_of = _format_yfinance_as_of(ticker, closes.index[-1], now_utc)
             val_str = f"{current:.2f}%" if ticker in RATE_TICKERS else f"{current:,.2f}"
             return f"- {name}: {val_str} (전일 비교 데이터 부족) [{as_of}]", None
         return f"- {name}: 데이터 수신 없음", None
@@ -325,11 +381,17 @@ def _build_rates_section() -> List[str]:
     lines = ["[금리]"]
     treasury = get_us_treasury_yields()
     if treasury and len(treasury.get("US10Y", [])) >= 2 and len(treasury.get("US2Y", [])) >= 2:
+        expected_us = _expected_us_close_date()
         for label, key in [("🇺🇸 미 국채 10년물", "US10Y"), ("🇺🇸 미 국채 2년물", "US2Y")]:
             series = treasury[key]
-            as_of, curr = series[-1]
+            latest_dt, curr = series[-1]
             _, prev = series[-2]
             prev_5d = series[-6][1] if len(series) >= 6 else None
+            as_of = (
+                f"{latest_dt.strftime('%m/%d')} 마감·미갱신(직전일)"
+                if latest_dt < expected_us
+                else f"{latest_dt.strftime('%m/%d')} 마감"
+            )
             lines.append(format_market_metric(label, key, curr, prev, prev_5d, as_of))
 
         us10y_curr, us10y_prev = treasury["US10Y"][-1][1], treasury["US10Y"][-2][1]
@@ -367,7 +429,10 @@ def get_market_data() -> str:
     if yf is None:
         return "⚠️ yfinance 라이브러리가 설치되어 있지 않습니다. (pip install yfinance)"
 
-    sections: List[str] = []
+    now_kst_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
+    sections: List[str] = [
+        f"⏱️ 수집 기준: {now_kst_str} (증시·국채=정규장 마감, 외환·선물·BTC=실시간)"
+    ]
     for group_title, tickers in MARKET_GROUPS:
         if group_title == "[금리]":
             sections.append("\n".join(_build_rates_section()))
