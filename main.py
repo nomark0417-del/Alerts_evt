@@ -1,12 +1,12 @@
 """
-텔레그램 기반 개인투자 · 글로벌 매크로 데일리/주간 리포트 봇 (main.py)
+텔레그램 기반 글로벌 매크로 · IB 리서치 스타일 데일리/주간 리포트 봇 (main.py)
 
 특징:
-- 글로벌/국내 핵심 매크로 지표 12종(1D 변동 + 5D 추세 + 기준일 + 10Y-2Y 금리차) 수집
-- CNBC · 한국경제 · Google News 최신 RSS(24~36시간 필터 + 중복 제거) 및 선택적 네이버 뉴스 연동
-- 개인투자자 관점(화~토 데일리 모닝 브리핑 / 월요일 주간 리뷰·전략) 프롬프트 분기
-- Gemini 가용 모델 자동 탐색·우선순위 정렬(Flash 우선, Lite 최후) 및 일시적 오류 재시도
-- 텔레그램 HTML 전용 포맷(스포일러 <tg-spoiler> 지원), 태그 안전 분할, 전송 재시도
+- 글로벌/국내 핵심 매크로 지표 24종(1D/5D/1M 변동 + 200일선 괴리 + 52주 고점 대비/백분위 + 크레딧·구리/금 비율·금리차) 수집
+- 미 연준(Fed)·한국은행 1차 정책 RSS(엄격 최신 필터) + CNBC · 연합뉴스 · 한국경제 · Google News + 네이버 뉴스 연동
+- IB 리서치 프레임(레짐 진단 · 크로스애셋 괴리 · Base/Risk 트리거 · 한국 전이 경로) 기반 데일리/주간 프롬프트 분기
+- Gemini 가용 모델 동적 탐색·우선순위 정렬(Pro 우선, Flash 자동 폴백) 및 일시적 오류 재시도
+- 텔레그램 HTML 전용 포맷(스포일러 <tg-spoiler> 지원), 태그 안전 분할, Gmail HTML 뉴스레터·Worker 동기화
 """
 
 import argparse
@@ -74,13 +74,13 @@ EMAIL_TO = _clean_env("EMAIL_TO")
 KST = timezone(timedelta(hours=9))
 US_EASTERN = ZoneInfo("America/New_York") if ZoneInfo is not None else timezone(timedelta(hours=-5))
 
-# 탐색 실패 시 사용할 예비 Gemini 모델 목록
+# 탐색 실패 시 사용할 예비 Gemini 모델 목록 (깊은 매크로 추론을 위해 Pro 우선)
 DEFAULT_GEMINI_MODELS: List[str] = [
-    "gemini-flash-latest",
-    "gemini-2.5-flash",
     "gemini-2.5-pro",
-    "gemini-2.0-flash",
     "gemini-pro-latest",
+    "gemini-2.5-flash",
+    "gemini-flash-latest",
+    "gemini-2.0-flash",
     "gemini-flash-lite-latest",
 ]
 
@@ -99,24 +99,51 @@ EXCLUDED_MODEL_KEYWORDS = (
     "bison",
 )
 
-# 수집 대상 매크로 지표 그룹 ([금리]는 미 재무부 공식 수익률곡선 우선 수집, 장애 시 Yahoo ^TNX/^IRX 폴백)
+# 수집 대상 매크로 지표 그룹 ([금리 & 변동성]의 국채금리는 미 재무부 공식 수익률곡선 우선 수집)
 MARKET_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
     (
-        "[증시 & 심리]",
+        "[증시 & 시장폭]",
         [
             ("🇺🇸 S&P 500", "^GSPC"),
+            ("🇺🇸 S&P500 동일가중", "RSP"),
             ("💻 나스닥", "^IXIC"),
+            ("🧩 러셀 2000 (IWM)", "IWM"),
             ("🔌 필라델피아 반도체", "^SOX"),
             ("🇰🇷 코스피", "^KS11"),
-            ("📊 VIX (공포지수)", "^VIX"),
+            ("🇰🇷 MSCI 한국 ETF", "EWY"),
         ],
     ),
-    ("[금리]", []),
+    (
+        "[섹터 로테이션 (미국)]",
+        [
+            ("⚙️ 기술 (XLK)", "XLK"),
+            ("🏦 금융 (XLF)", "XLF"),
+            ("⛽ 에너지 (XLE)", "XLE"),
+            ("🛡️ 유틸리티 (XLU)", "XLU"),
+        ],
+    ),
+    (
+        "[금리 & 변동성]",
+        [
+            ("💧 물가연동채 (TIP)", "TIP"),
+            ("📊 주식 변동성 (VIX)", "^VIX"),
+            ("📉 채권 변동성 (MOVE)", "^MOVE"),
+        ],
+    ),
+    (
+        "[크레딧 (신용 리스크)]",
+        [
+            ("⚠️ 하이일드 채권 (HYG)", "HYG"),
+            ("🏛️ 투자등급 채권 (LQD)", "LQD"),
+        ],
+    ),
     (
         "[외환]",
         [
             ("💵 달러 인덱스 (DXY)", "DX-Y.NYB"),
             ("🇰🇷 원/달러 환율", "KRW=X"),
+            ("🇯🇵 달러/엔 환율", "JPY=X"),
+            ("🇨🇳 달러/위안 (역내)", "CNY=X"),
         ],
     ),
     (
@@ -124,30 +151,80 @@ MARKET_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
         [
             ("🛢️ WTI 국제유가", "CL=F"),
             ("🥇 금 선물", "GC=F"),
+            ("🔩 구리 선물", "HG=F"),
             ("₿ 비트코인 (BTC)", "BTC-USD"),
         ],
     ),
 ]
 
 RATE_TICKERS = {"^TNX", "^IRX", "US10Y", "US2Y"}
-CONTINUOUS_TICKERS = {"DX-Y.NYB", "KRW=X", "CL=F", "GC=F", "BTC-USD"}
-US_EQUITY_TICKERS = {"^GSPC", "^IXIC", "^SOX", "^VIX"}
+VOLATILITY_TICKERS = {"^VIX", "^MOVE"}
+CONTINUOUS_TICKERS = {"DX-Y.NYB", "KRW=X", "JPY=X", "CNY=X", "CL=F", "GC=F", "HG=F", "BTC-USD"}
+US_EQUITY_TICKERS = {
+    "^GSPC",
+    "RSP",
+    "^IXIC",
+    "IWM",
+    "^SOX",
+    "EWY",
+    "XLK",
+    "XLF",
+    "XLE",
+    "XLU",
+    "TIP",
+    "HYG",
+    "LQD",
+    "^VIX",
+    "^MOVE",
+}
 
 # 네이버 뉴스 검색어 (네이버 검색 API는 OR 대신 공백 포함 '|' 연산자 사용)
 NAVER_NEWS_QUERY = "미국증시 | 코스피 | 환율 | 기준금리 | 국채금리"
 
-# 검증된 글로벌/국내 RSS 피드: (출처명, URL, 최대 수집 건수, Google News 여부)
-RSS_FEEDS: List[Tuple[str, str, int, bool]] = [
+# 검증된 1차 정책/글로벌/국내 RSS 피드:
+# (출처명, URL, 최대 수집 건수, Google News 여부, strict_cutoff 여부)
+# strict_cutoff=True인 1차 정책 소스는 cutoff 이내 신규 발표가 있을 때만 포함합니다.
+RSS_FEEDS: List[Tuple[str, str, int, bool, bool]] = [
+    (
+        "연준 보도자료 (Fed)",
+        "https://www.federalreserve.gov/feeds/press_monetary.xml",
+        2,
+        False,
+        True,
+    ),
+    (
+        "연준 위원 연설 (Fed)",
+        "https://www.federalreserve.gov/feeds/speeches.xml",
+        2,
+        False,
+        True,
+    ),
+    (
+        "한국은행 보도자료",
+        "https://www.bok.or.kr/portal/bbs/B0000501/news.rss",
+        2,
+        False,
+        True,
+    ),
+    (
+        "한국은행 금통위 의사록",
+        "https://www.bok.or.kr/portal/bbs/B0000245/news.rss",
+        1,
+        False,
+        True,
+    ),
     (
         "CNBC Economy",
         "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
         3,
+        False,
         False,
     ),
     (
         "CNBC Finance",
         "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
         2,
+        False,
         False,
     ),
     (
@@ -157,11 +234,13 @@ RSS_FEEDS: List[Tuple[str, str, int, bool]] = [
         + "&hl=en-US&gl=US&ceid=US:en",
         3,
         True,
+        False,
     ),
     (
         "연합뉴스 마켓",
         "https://www.yna.co.kr/rss/market.xml",
         3,
+        False,
         False,
     ),
     (
@@ -169,11 +248,13 @@ RSS_FEEDS: List[Tuple[str, str, int, bool]] = [
         "https://www.yna.co.kr/rss/economy.xml",
         2,
         False,
+        False,
     ),
     (
         "한국경제 금융",
         "https://www.hankyung.com/feed/finance",
         2,
+        False,
         False,
     ),
     (
@@ -183,11 +264,12 @@ RSS_FEEDS: List[Tuple[str, str, int, bool]] = [
         + "&hl=ko&gl=KR&ceid=KR:ko",
         2,
         True,
+        False,
     ),
 ]
 
 TELEGRAM_MAX_LENGTH = 3800
-MAX_TOTAL_NEWS_ITEMS = 14
+MAX_TOTAL_NEWS_ITEMS = 18
 TELEGRAM_ALLOWED_TAGS = ("b", "i", "code", "tg-spoiler")
 
 
@@ -201,33 +283,98 @@ def format_market_metric(
     previous: float,
     prev_5d: Optional[float] = None,
     as_of: Optional[str] = None,
+    *,
+    prev_20d: Optional[float] = None,
+    ma_200: Optional[float] = None,
+    high_52w: Optional[float] = None,
+    pct_rank_1y: Optional[float] = None,
 ) -> str:
-    """개별 지표의 현재가, 전일 대비 변동(금리는 bp, 일반은 %), 5거래일 추세 및 기준일을 포맷팅합니다."""
+    """개별 지표의 현재가, 1D/5D/1M 변동, 200일선 괴리·52주 고점 대비(또는 1Y 백분위) 및 기준 시점을 포맷팅합니다."""
     date_part = f" [{as_of}]" if as_of else ""
     if previous == 0:
         val_fmt = f"{current:,.0f}" if ticker == "BTC-USD" else f"{current:,.2f}"
         return f"- {name}: {val_fmt} (변동 데이터 없음){date_part}"
 
+    extra_parts: List[str] = []
+
     if ticker in RATE_TICKERS:
         bp = (current - previous) * 100
         sign = "+" if bp > 0 else ""
-        trend_part = ""
         if prev_5d is not None:
             bp5 = (current - prev_5d) * 100
             sign5 = "+" if bp5 > 0 else ""
-            trend_part = f" | 5D {sign5}{bp5:.0f}bp"
-        return f"- {name}: {current:.2f}% ({sign}{bp:.1f}bp{trend_part}){date_part}"
+            extra_parts.append(f"5D {sign5}{bp5:.0f}bp")
+        if prev_20d is not None:
+            bp20 = (current - prev_20d) * 100
+            sign20 = "+" if bp20 > 0 else ""
+            extra_parts.append(f"1M {sign20}{bp20:.0f}bp")
+        trend_str = f" | {' | '.join(extra_parts)}" if extra_parts else ""
+        return f"- {name}: {current:.2f}% ({sign}{bp:.1f}bp{trend_str}){date_part}"
 
     val_str = f"{current:,.0f}" if ticker == "BTC-USD" else f"{current:,.2f}"
     pct = ((current - previous) / previous) * 100
     sign = "+" if pct > 0 else ""
-    trend_part = ""
+
     if prev_5d is not None and prev_5d != 0:
         pct5 = ((current - prev_5d) / prev_5d) * 100
         sign5 = "+" if pct5 > 0 else ""
-        trend_part = f" | 5D {sign5}{pct5:,.1f}%"
+        extra_parts.append(f"5D {sign5}{pct5:,.1f}%")
+    if prev_20d is not None and prev_20d != 0:
+        pct20 = ((current - prev_20d) / prev_20d) * 100
+        sign20 = "+" if pct20 > 0 else ""
+        extra_parts.append(f"1M {sign20}{pct20:,.1f}%")
 
-    return f"- {name}: {val_str} ({sign}{pct:,.2f}%{trend_part}){date_part}"
+    if ticker in VOLATILITY_TICKERS:
+        if pct_rank_1y is not None:
+            extra_parts.append(f"1Y백분위 {pct_rank_1y:.0f}%")
+    else:
+        if ma_200 is not None and ma_200 != 0:
+            ma_gap = ((current - ma_200) / ma_200) * 100
+            sign_ma = "+" if ma_gap > 0 else ""
+            extra_parts.append(f"200MA {sign_ma}{ma_gap:,.1f}%")
+        if high_52w is not None and high_52w != 0:
+            dd_52w = ((current - high_52w) / high_52w) * 100
+            if abs(dd_52w) < 0.05:
+                dd_52w = 0.0
+            extra_parts.append(f"52W고 {dd_52w:,.1f}%")
+
+    trend_str = f" | {' | '.join(extra_parts)}" if extra_parts else ""
+    return f"- {name}: {val_str} ({sign}{pct:,.2f}%{trend_str}){date_part}"
+
+
+def _format_ratio_signal(
+    label: str,
+    num_stats: Optional[Dict[str, Optional[float]]],
+    den_stats: Optional[Dict[str, Optional[float]]],
+    pos_tag: str,
+    neg_tag: str,
+) -> Optional[str]:
+    """두 자산 가격의 비율 변화(1D/5D)로 크로스-애셋 상대강도 시그널을 계산합니다."""
+    if not num_stats or not den_stats:
+        return None
+    n_curr, n_prev = num_stats.get("current"), num_stats.get("previous")
+    d_curr, d_prev = den_stats.get("current"), den_stats.get("previous")
+    if not (n_curr and n_prev and d_curr and d_prev):
+        return None
+
+    r_curr = n_curr / d_curr
+    r_prev = n_prev / d_prev
+    if r_prev == 0:
+        return None
+    pct_1d = ((r_curr - r_prev) / r_prev) * 100
+    sign_1d = "+" if pct_1d > 0 else ""
+
+    parts = [f"1D {sign_1d}{pct_1d:.2f}%"]
+    n_5d, d_5d = num_stats.get("prev_5d"), den_stats.get("prev_5d")
+    if n_5d and d_5d:
+        r_5d = n_5d / d_5d
+        if r_5d != 0:
+            pct_5d = ((r_curr - r_5d) / r_5d) * 100
+            sign_5d = "+" if pct_5d > 0 else ""
+            parts.append(f"5D {sign_5d}{pct_5d:.2f}%")
+
+    regime_hint = pos_tag if pct_1d >= 0 else neg_tag
+    return f"- 📐 {label}: {' | '.join(parts)} ({regime_hint})"
 
 
 def format_yield_spread(
@@ -280,7 +427,7 @@ def get_us_treasury_yields() -> Optional[Dict[str, List[Tuple[date, float]]]]:
     current_year = datetime.now(KST).year
     try:
         rows = _fetch_treasury_csv_year(current_year)
-        if len(rows) < 6:
+        if len(rows) < 30:
             try:
                 prev_rows = _fetch_treasury_csv_year(current_year - 1)
                 rows.extend(prev_rows)
@@ -351,21 +498,38 @@ def _format_yfinance_as_of(ticker: str, last_index_dt: datetime, now_utc: dateti
 def _fetch_yfinance_metric(
     name: str,
     ticker: str,
-) -> Tuple[str, Optional[Tuple[float, float]]]:
-    """단일 Yahoo Finance 티커의 1D/5D 지표를 수집하고 (포맷 라인, (현재가, 전일가))를 반환합니다."""
+) -> Tuple[str, Optional[Dict[str, Optional[float]]]]:
+    """단일 Yahoo Finance 티커의 1년 시계열을 수집해 1D/5D/1M/200MA/52W 위치 및 요약 수치를 반환합니다."""
     try:
-        hist = yf.Ticker(ticker).history(period="10d")
+        hist = yf.Ticker(ticker).history(period="1y")
         closes = hist["Close"].dropna()
         now_utc = datetime.now(timezone.utc)
         if len(closes) >= 2:
             current = float(closes.iloc[-1])
             previous = float(closes.iloc[-2])
             prev_5d = float(closes.iloc[-6]) if len(closes) >= 6 else None
-            as_of = _format_yfinance_as_of(ticker, closes.index[-1], now_utc)
-            return (
-                format_market_metric(name, ticker, current, previous, prev_5d, as_of),
-                (current, previous),
+            prev_20d = float(closes.iloc[-21]) if len(closes) >= 21 else None
+            ma_200 = float(closes.iloc[-200:].mean()) if len(closes) >= 180 else None
+            high_52w = float(closes.max()) if len(closes) >= 60 else None
+            pct_rank_1y = (
+                (float((closes <= current).sum()) / len(closes)) * 100
+                if (ticker in VOLATILITY_TICKERS and len(closes) >= 60)
+                else None
             )
+            as_of = _format_yfinance_as_of(ticker, closes.index[-1], now_utc)
+            line = format_market_metric(
+                name,
+                ticker,
+                current,
+                previous,
+                prev_5d,
+                as_of,
+                prev_20d=prev_20d,
+                ma_200=ma_200,
+                high_52w=high_52w,
+                pct_rank_1y=pct_rank_1y,
+            )
+            return line, {"current": current, "previous": previous, "prev_5d": prev_5d}
         if len(closes) == 1:
             current = float(closes.iloc[-1])
             as_of = _format_yfinance_as_of(ticker, closes.index[-1], now_utc)
@@ -376,23 +540,27 @@ def _fetch_yfinance_metric(
         return f"- {name}: 수집 오류 ({exc})", None
 
 
-def _build_rates_section() -> List[str]:
-    """[금리] 섹션을 구성합니다. 미 재무부 공식 10Y/2Y를 우선 사용하고 장애 시 Yahoo ^TNX/^IRX로 폴백합니다."""
-    lines = ["[금리]"]
+def _build_rates_section(extra_tickers: Optional[List[Tuple[str, str]]] = None) -> List[str]:
+    """[금리 & 변동성] 섹션을 구성합니다. 미 재무부 10Y/2Y를 우선 사용하고, 미갱신 시 Yahoo ^TNX로 당일 변화를 보완합니다."""
+    lines = ["[금리 & 변동성]"]
     treasury = get_us_treasury_yields()
     if treasury and len(treasury.get("US10Y", [])) >= 2 and len(treasury.get("US2Y", [])) >= 2:
         expected_us = _expected_us_close_date()
+        is_stale = False
         for label, key in [("🇺🇸 미 국채 10년물", "US10Y"), ("🇺🇸 미 국채 2년물", "US2Y")]:
             series = treasury[key]
             latest_dt, curr = series[-1]
             _, prev = series[-2]
             prev_5d = series[-6][1] if len(series) >= 6 else None
-            as_of = (
-                f"{latest_dt.strftime('%m/%d')} 마감·미갱신(직전일)"
-                if latest_dt < expected_us
-                else f"{latest_dt.strftime('%m/%d')} 마감"
+            prev_20d = series[-21][1] if len(series) >= 21 else None
+            if latest_dt < expected_us:
+                is_stale = True
+                as_of = f"{latest_dt.strftime('%m/%d')} 마감·미갱신(직전일)"
+            else:
+                as_of = f"{latest_dt.strftime('%m/%d')} 마감"
+            lines.append(
+                format_market_metric(label, key, curr, prev, prev_5d, as_of, prev_20d=prev_20d)
             )
-            lines.append(format_market_metric(label, key, curr, prev, prev_5d, as_of))
 
         us10y_curr, us10y_prev = treasury["US10Y"][-1][1], treasury["US10Y"][-2][1]
         us2y_curr, us2y_prev = treasury["US2Y"][-1][1], treasury["US2Y"][-2][1]
@@ -401,57 +569,105 @@ def _build_rates_section() -> List[str]:
         )
         if spread_line:
             lines.append(spread_line)
-        return lines
+        if is_stale:
+            tnx_line, _ = _fetch_yfinance_metric("🇺🇸 미 국채 10년물 (Yahoo ^TNX 보완)", "^TNX")
+            lines.append(tnx_line)
+    else:
+        # Yahoo Finance 폴백 (^TNX 10년물 & ^IRX 3개월물)
+        rate_stats: Dict[str, Dict[str, Optional[float]]] = {}
+        for label, ticker in [("🇺🇸 미 국채 10년물", "^TNX"), ("🇺🇸 미 국채 3개월물", "^IRX")]:
+            line, stats = _fetch_yfinance_metric(label, ticker)
+            lines.append(line)
+            if stats is not None:
+                rate_stats[ticker] = stats
 
-    # Yahoo Finance 폴백 (^TNX 10년물 & ^IRX 3개월물)
-    rate_pairs: Dict[str, Tuple[float, float]] = {}
-    for label, ticker in [("🇺🇸 미 국채 10년물", "^TNX"), ("🇺🇸 미 국채 3개월물", "^IRX")]:
-        line, pair = _fetch_yfinance_metric(label, ticker)
+        if "^TNX" in rate_stats and "^IRX" in rate_stats:
+            tnx_curr = rate_stats["^TNX"]["current"]
+            tnx_prev = rate_stats["^TNX"]["previous"]
+            irx_curr = rate_stats["^IRX"]["current"]
+            irx_prev = rate_stats["^IRX"]["previous"]
+            if tnx_curr and tnx_prev and irx_curr and irx_prev:
+                spread_line = format_yield_spread(
+                    tnx_curr,
+                    tnx_prev,
+                    irx_curr,
+                    irx_prev,
+                    label="10Y-3M 금리차",
+                )
+                if spread_line:
+                    lines.append(spread_line)
+
+    for label, ticker in extra_tickers or []:
+        line, _ = _fetch_yfinance_metric(label, ticker)
         lines.append(line)
-        if pair is not None:
-            rate_pairs[ticker] = pair
 
-    if "^TNX" in rate_pairs and "^IRX" in rate_pairs:
-        spread_line = format_yield_spread(
-            rate_pairs["^TNX"][0],
-            rate_pairs["^TNX"][1],
-            rate_pairs["^IRX"][0],
-            rate_pairs["^IRX"][1],
-            label="10Y-3M 금리차",
-        )
-        if spread_line:
-            lines.append(spread_line)
     return lines
 
 
 def get_market_data() -> str:
-    """yfinance와 미 재무부 수익률곡선으로 그룹별 매크로 지표를 수집하고 1D/5D/기준일·금리차를 계산합니다."""
+    """yfinance(1Y 시계열)와 미 재무부 수익률곡선으로 그룹별 매크로 지표 및 크로스-애셋 비율을 수집합니다."""
     if yf is None:
         return "⚠️ yfinance 라이브러리가 설치되어 있지 않습니다. (pip install yfinance)"
 
     now_kst_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
     sections: List[str] = [
-        f"⏱️ 수집 기준: {now_kst_str} (증시·국채=정규장 마감, 외환·선물·BTC=실시간)"
+        f"⏱️ 수집 기준: {now_kst_str} (증시·국채·크레딧=정규장 마감, 외환·선물·BTC=실시간)"
     ]
+    stats_by_ticker: Dict[str, Optional[Dict[str, Optional[float]]]] = {}
+
     for group_title, tickers in MARKET_GROUPS:
-        if group_title == "[금리]":
-            sections.append("\n".join(_build_rates_section()))
+        if group_title == "[금리 & 변동성]":
+            sections.append("\n".join(_build_rates_section(tickers)))
             continue
 
         lines: List[str] = [group_title]
         for name, ticker in tickers:
-            line, _ = _fetch_yfinance_metric(name, ticker)
+            line, stats = _fetch_yfinance_metric(name, ticker)
             lines.append(line)
+            stats_by_ticker[ticker] = stats
+
+        if group_title == "[증시 & 시장폭]":
+            breadth_line = _format_ratio_signal(
+                "시장폭 (RSP/S&P500 상대강도)",
+                stats_by_ticker.get("RSP"),
+                stats_by_ticker.get("^GSPC"),
+                pos_tag="동일가중 확산",
+                neg_tag="대형주 쏠림",
+            )
+            if breadth_line:
+                lines.append(breadth_line)
+        elif group_title == "[크레딧 (신용 리스크)]":
+            credit_line = _format_ratio_signal(
+                "크레딧 (HYG/LQD 상대강도)",
+                stats_by_ticker.get("HYG"),
+                stats_by_ticker.get("LQD"),
+                pos_tag="위험선호·스프레드 축소",
+                neg_tag="안전선호·신용경계",
+            )
+            if credit_line:
+                lines.append(credit_line)
+        elif group_title == "[원자재 & 위험자산]":
+            cu_au_line = _format_ratio_signal(
+                "구리/금 비율 (HG/GC)",
+                stats_by_ticker.get("HG=F"),
+                stats_by_ticker.get("GC=F"),
+                pos_tag="경기민감 우위",
+                neg_tag="안전자산 우위",
+            )
+            if cu_au_line:
+                lines.append(cu_au_line)
+
         sections.append("\n".join(lines))
 
     return "\n\n".join(sections)
 
 
 def clean_html_text(raw_text: str) -> str:
-    """HTML 태그와 엔티티를 제거하고 연속 공백을 정리합니다."""
-    no_tags = re.sub(r"<[^>]+>", " ", raw_text or "")
-    unescaped = html.unescape(no_tags)
-    return re.sub(r"\s+", " ", unescaped).strip()
+    """이중 이스케이프된 HTML 태그(&lt;p&gt; 등)와 엔티티를 제거하고 연속 공백을 정리합니다."""
+    unescaped_first = html.unescape(raw_text or "")
+    no_tags = re.sub(r"<[^>]+>", " ", unescaped_first)
+    unescaped_final = html.unescape(no_tags)
+    return re.sub(r"\s+", " ", unescaped_final).strip()
 
 
 def _parse_pub_date(raw_date: str) -> Optional[datetime]:
@@ -474,7 +690,7 @@ def _normalize_title_key(title: str) -> str:
     return normalized[:24]
 
 
-def _truncate_summary(summary: str, limit: int = 150) -> str:
+def _truncate_summary(summary: str, limit: int = 450) -> str:
     """기사 요약을 지정 길이로 깔끔하게 자릅니다."""
     if len(summary) <= limit:
         return summary
@@ -561,7 +777,7 @@ def get_rss_news(
     per_feed_lists: List[List[str]] = []
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-    for source_name, feed_url, max_items, is_google_news in RSS_FEEDS:
+    for source_name, feed_url, max_items, is_google_news, strict_cutoff in RSS_FEEDS:
         feed_entries: List[str] = []
         try:
             resp = requests.get(feed_url, headers=headers, timeout=10)
@@ -591,7 +807,7 @@ def get_rss_news(
 
             fresh.sort(key=lambda row: row[0], reverse=True)
             selected: List[Tuple[Optional[datetime], str, str]] = list(fresh[:max_items])
-            if not selected:
+            if not selected and not strict_cutoff:
                 older.sort(
                     key=lambda row: row[0] or datetime.min.replace(tzinfo=timezone.utc),
                     reverse=True,
@@ -663,9 +879,9 @@ def build_investor_prompt(
     news_summary: str,
     mode: str = "daily",
 ) -> str:
-    """개인투자자 및 거시경제 브리핑 관점의 텔레그램 HTML 전용 프롬프트를 생성합니다."""
-    common_rules = f"""당신은 글로벌 매크로 전략가이자 개인투자자 전담 애널리스트입니다.
-시황의 숫자만 나열하지 말고 지표 간 인과관계를 쉽게 풀어 설명하며, 특정 종목 매수·매도 추천(리딩) 대신 자산배분과 리스크 관리 관점의 판단 근거를 제공합니다.
+    """국내외 IB 매크로 전략가 관점의 텔레그램 HTML 전용 리서치 노트 프롬프트를 생성합니다."""
+    common_rules = f"""당신은 글로벌 투자은행(IB) 매크로 리서치 데스크의 수석 전략가입니다.
+단순 뉴스 나열이나 교과서적 기초 설명을 배제하고, 자산군 간 크로스-애셋 인과관계·레짐 변화·수치 기반 트리거와 한국 시장 전이 경로를 압축적으로 제시하는 기관 수준의 모닝 전략 노트를 작성하세요. (특정 개별 종목 매수·매도 리딩은 금지하며, 자산군·스타일·리스크 관리 관점의 의사결정 근거를 제공합니다.)
 
 [작성 기준일]
 {date_str}
@@ -673,73 +889,71 @@ def build_investor_prompt(
 [수집된 마켓 지표]
 {market_summary}
 
-[수집된 핵심 뉴스]
+[수집된 핵심 뉴스 및 1차 정책 소스]
 {news_summary}
 
 [엄격한 작성 원칙]
-1. 환각 금지: 반드시 위 [수집된 마켓 지표]와 [수집된 핵심 뉴스]에 있는 수치·사건만 근거로 작성하세요. 제공되지 않은 경제지표 발표일, 기업 실적, 정책 수치를 지어내지 마세요.
-2. 시차 구분: 각 지표 끝의 [MM/DD] 기준일을 확인해 한국장(전일 15:30 마감)과 미국장·국채·원자재(당일 새벽 마감)의 시차를 구분해 해석하세요.
-3. 단기 vs 추세 병행: 전일 등락(1D)뿐 아니라 최근 5거래일(5D) 추세와 10Y-2Y 금리차를 함께 해석해 일시적 변동과 추세를 구분하세요.
+1. 환각 금지: 반드시 위 [수집된 마켓 지표]와 [수집된 핵심 뉴스]에 존재하는 수치·사건만 근거로 작성하세요. 입력에 없는 경제지표 발표일, 컨센서스 수치, 기업 실적을 지어내지 마세요.
+2. 기준 시점·시차 엄수: 각 지표 끝 라벨([MM/DD 종가], [KST MM/DD HH:MM 실시간], [MM/DD 마감·미갱신(직전일)] 등)을 반드시 확인해 정규장 확정 종가와 24시간 실시간 시세, 미 재무부 금리 미갱신 시 Yahoo ^TNX 보완 수치를 혼동하지 마세요. 특히 한국장(전일 15:30)과 밤사이 미국장·EWY 차이를 구분해 해석하세요.
+3. 다층 시계열·내부 폭 해석: 1D 단기 등락뿐 아니라 5D·1M 추세, 200일 이동평균선(200MA) 괴리, 52주 고점 대비 낙폭(52W고), VIX/MOVE 1Y 백분위, 시장폭(RSP/S&amp;P500), 크레딧(HYG/LQD), 구리/금 비율(HG/GC), 10Y-2Y 금리차를 결합해 추세와 단기 노이즈·괴리(Divergence)를 분리하세요.
 4. 텔레그램 HTML 전용 출력:
    - 오직 <b>, <i>, <code>, <tg-spoiler> 태그만 사용하세요.
    - 마크다운 문법(**, ##, *, _, `)은 절대 사용하지 마세요.
-   - 본문 내 특수기호 &, <, > 는 HTML 태그를 제외하고 &amp;, &lt;, &gt; 로 쓰거나 한글·화살표(→, ·, vs)로 대체하세요.
-5. 심층 분석 원칙: 분량 제한에 구애받지 말고, 그날의 핵심 매크로 이슈·지표 간 인과관계·반대 시나리오·자산군별 시사점을 구체적 근거와 함께 깊이 있게 해설하세요. 단, 불필요한 반복이나 미사여구는 배제하고 정보 밀도를 높게 유지하세요."""
+   - 본문 내 특수기호 &, <, > 는 HTML 태그를 제외하고 &amp;, &lt;, &gt; 로 쓰거나 한글·화살표(→, ↔, ·, vs)로 대체하세요.
+5. IB 리서치 문체: 불필요한 미사여구나 초보자용 용어 풀이를 생략하고, 모든 주장 옆에 실제 근거 수치를 괄호로 병기해 정보 밀도를 극대화하세요."""
 
     if mode == "weekly":
         structure = """
-아래 4단계 주간 리포트 구조로 작성하세요. 각 섹션 제목은 <b>...</b>로 감싸세요.
+아래 4단계 IB 주간 매크로 전략 노트 구조로 작성하세요. 각 섹션 제목은 <b>...</b>로 감싸세요.
 
-<b>1. ⚡ 지난주 시장 3줄 요약</b>
-- 지난 5거래일(5D) 추세를 중심으로 글로벌 증시 · 금리/환율 · 국내 시장 흐름을 3줄로 압축하세요.
+<b>1. ⚡ 주간 매크로 레짐 &amp; 핵심 요약</b>
+- 지난주(5D)·월간(1M)·200MA 추세를 근거로 현재 시장 레짐(예: 리플레이션/스태그플레이션 경계/골디락스/위험회피 등)을 판정하고 글로벌 증시 · 금리/크레딧 · 국내 함의를 3줄로 압축하세요.
 
-<b>2. 📊 자산군별 주간 흐름 &amp; 매크로 진단</b>
-- 주식(S&amp;P 500·나스닥·반도체·코스피), 채권/금리(10년물·2년물·10Y-2Y 금리차), 외환(DXY·원/달러), 원자재·위험자산(WTI·금·BTC)의 주간 방향성과 연결고리를 설명하세요.
-- 시장 컨센서스와 반대 방향으로 움직일 수 있는 리스크 요인 1가지를 짚어주세요.
+<b>2. 📊 크로스-애셋 · 시장폭 · 크레딧 정밀 진단</b>
+- 주식 내부 폭(S&amp;P 500 vs RSP·IWM, 섹터 로테이션 XLK·XLF·XLE·XLU), 채권/변동성(10Y·2Y·10Y-2Y 금리차·TIP·MOVE), 크레딧(HYG/LQD 상대강도), 외환(DXY·원/달러·엔화·위안화), 원자재(WTI·구리/금 비율·BTC)의 연결고리와 이례적 괴리(Divergence)를 해설하세요.
+- 시장 컨센서스와 반대 방향으로 가격이 재조정될 핵심 리스크 요인 1가지를 짚어주세요.
 
-<b>3. 🗓️ 이번 주 주목할 이슈 &amp; 관전 포인트</b>
-- 수집된 뉴스에서 드러난 핵심 변수(중앙은행 기조, 물가·경기, 지정학·산업 이슈)를 3가지 이내로 정리하세요. (입력에 없는 구체적 발표 날짜는 단정하지 마세요.)
+<b>3. 🗓️ 이번 주 정책 · 거시 핵심 변수</b>
+- 수집된 연준·한국은행 1차 소스와 글로벌/국내 뉴스에서 확인된 정책 기조·물가·경기·지정학 핵심 변수 3가지를 정리하세요. (입력에 없는 미확인 발표 일자는 추측 금지)
 
-<b>4. 🧭 이번 주 포트폴리오 점검 &amp; 리스크 체크</b>
-- 개인투자자가 이번 주 자신의 자산 비중과 현금·환헤지 여력을 점검할 질문 1개를 던지세요.
-- 바로 아래에 핵심 체크 포인트를 <tg-spoiler>...</tg-spoiler> 태그로 감싸 가려서 제공하세요."""
+<b>4. 🎯 주간 시나리오 트리거 &amp; 포지셔닝 체크</b>
+- 이번 주 뷰를 강화하거나 무효화할 핵심 가격/금리 트리거(Base vs Risk Case)와 자산배분(주식 베타·듀레이션·달러/원 헤지·스타일) 시사점을 제시하세요.
+- 핵심 실전 체크리스트 2~3가지를 <tg-spoiler>...</tg-spoiler> 태그로 감싸 배치하세요."""
     else:
         structure = """
-아래 5단계 데일리 모닝 브리핑 구조로 작성하세요. 각 섹션 제목은 <b>...</b>로 감싸세요.
+아래 5단계 IB 모닝 전략 노트 구조로 작성하세요. 각 섹션 제목은 <b>...</b>로 감싸세요.
 
-<b>1. ⚡ 3줄 핵심 요약</b>
-- 바쁜 아침 15초 만에 읽을 수 있게 글로벌 증시 · 금리/환율 · 국내 시사점을 각각 1줄씩 요약하세요.
+<b>1. ⚡ Executive Summary &amp; 매크로 레짐 진단</b>
+- 현재 시장을 지배하는 매크로 레짐(성장/물가/유동성·Risk-On/Off)을 1줄로 규정하고, 글로벌 증시·금리/크레딧·한국장 시사점을 각각 1줄씩 압축하세요.
 
-<b>2. 🌍 글로벌 매크로 &amp; 인과관계</b>
-- 증시(S&amp;P 500·나스닥·필라델피아 반도체) ↔ 금리(10년물·2년물·10Y-2Y 금리차) ↔ 달러(DXY·원/달러) ↔ 원자재·BTC(WTI·금·비트코인) 간 인과관계 사슬을 3~4개 포인트로 해설하세요.
-- 기본 시나리오 외에 반대로 움직일 수 있는 대안 시나리오(리스크) 1가지를 함께 제시하세요.
+<b>2. 🔀 크로스-애셋 인과관계 &amp; 괴리(Divergence) 점검</b>
+- [증시/시장폭(S&amp;P 500·RSP·IWM·SOX·섹터)] ↔ [금리/변동성(10Y·2Y·10Y-2Y·TIP·VIX·MOVE)] ↔ [크레딧(HYG/LQD)] ↔ [FX/원자재(DXY·JPY·CNY·WTI·구리/금·BTC)] 간의 1차·2차 인과 사슬을 3~4개 포인트로 해부하세요.
+- 자산군 간 엇박자(예: 주가 상승 vs HYG/LQD 약세 또는 VIX/MOVE 상승, 기술주 vs 동일가중/유틸리티 괴리 등)가 있다면 최우선으로 포착해 의미를 해석하세요.
 
-<b>3. 🇰🇷 국내 시장 &amp; 자산군별 체크포인트</b>
-- 밤사이 미국장·반도체·원/달러 변화가 오늘 코스피 장세와 주요 자산군(주식·채권·달러·원자재)에 주는 시사점을 정리하세요. (개별 종목 추천 금지)
+<b>3. 🎯 시나리오 &amp; 핵심 트리거 (Base vs Risk Case)</b>
+- Base Case와 대안 Risk Case를 구분하고, 어떤 수치 레벨/방향(예: 미 10년물, DXY, VIX, HYG/LQD)이 깨질 때 뷰를 수정해야 하는지 무효화 조건과 자산배분(듀레이션·주식 베타·달러 노출) 함의를 제시하세요.
 
-<b>4. 📰 오늘의 핵심 뉴스 브리핑</b>
-- 수집된 글로벌·국내 뉴스 중 가장 중요한 3~4건을 선별해, 각 건마다 "핵심 내용 → 투자자 관점 의미" 2줄로 정리하세요.
+<b>4. 🇰🇷 한국 시장 전이 경로 &amp; 수급 체크</b>
+- 밤사이 <code>EWY</code> + <code>SOX</code> + <code>KRW=X</code>(실시간) + <code>JPY/CNY</code> + 미 10년물 조합이 오늘 코스피 시초가·외국인 현/선물 수급·업종 스타일(수출 대형주 vs 금리민감/내수·방어주)에 미치는 영향을 전이 경로별로 분석하세요.
 
-<b>5. 💡 오늘의 투자 인사이트 &amp; 점검 질문</b>
-- 오늘 시황에서 짚어볼 매크로/투자 원리 1가지를 쉽게 설명하고, 내 포트폴리오에 대입해 볼 질문 1개를 제시하세요.
-- 질문 바로 아래에 실전 점검 포인트를 <tg-spoiler>...</tg-spoiler> 태그로 감싸 가려서 배치하세요."""
+<b>5. 📰 핵심 뉴스 · 정책 시그널 &amp; 금일 체크리스트</b>
+- 수집된 1차 정책(연준/한은) 및 글로벌·국내 핵심 뉴스 3~5건을 선별해 "팩트 요약 → 매크로/포지셔닝 함의" 2줄로 압축하세요.
+- 맨 아래에는 오늘 장중/야간 최우선 관찰 포인트 2~3가지를 <tg-spoiler>...</tg-spoiler> 태그로 감싸 배치하세요."""
 
     return f"{common_rules}\n{structure}\n"
 
 
 def _score_gemini_model(model_name: str) -> Tuple[int, Tuple[int, ...], int, str]:
-    """발견된 Gemini 모델을 우선순위(Flash > Pro > Lite, 최신 안정판 우선)로 정렬하기 위한 키를 반환합니다."""
+    """발견된 Gemini 모델을 우선순위(Pro > Flash > Lite, 최신 안정판 우선)로 정렬하기 위한 키를 반환합니다."""
     lower = model_name.lower()
-    if lower == "gemini-flash-latest":
+    if lower == "gemini-pro-latest" or ("pro" in lower and "lite" not in lower):
         tier = 0
-    elif "flash" in lower and "lite" not in lower:
+    elif lower == "gemini-flash-latest" or ("flash" in lower and "lite" not in lower):
         tier = 1
-    elif lower == "gemini-pro-latest" or ("pro" in lower and "lite" not in lower):
-        tier = 2
     elif lower == "gemini-flash-lite-latest" or "lite" in lower:
-        tier = 3
+        tier = 2
     else:
-        tier = 4
+        tier = 3
 
     ver_match = re.search(r"gemini-(\d+(?:\.\d+)?)", lower)
     if ver_match:
@@ -833,7 +1047,7 @@ def generate_ai_report(prompt: str) -> str:
         )
         for attempt_idx in range(2):
             try:
-                response = requests.post(url, headers=headers, json=payload, timeout=60)
+                response = requests.post(url, headers=headers, json=payload, timeout=120)
                 if response.status_code in (404, 429):
                     last_error = requests.HTTPError(
                         f"HTTP {response.status_code} for {model_name}", response=response
@@ -1393,37 +1607,65 @@ def _build_sample_market_summary() -> str:
     """--dry-run 검증용 샘플 마켓 지표 문자열을 생성합니다."""
     return "\n\n".join(
         [
+            "⏱️ 수집 기준: 2026-11-22 07:12 KST (증시·국채·크레딧=정규장 마감, 외환·선물·BTC=실시간)",
             "\n".join(
                 [
-                    "[증시 & 심리]",
-                    format_market_metric("🇺🇸 S&P 500", "^GSPC", 6910.39, 6865.20, 6820.10, "11/21"),
-                    format_market_metric("💻 나스닥", "^IXIC", 22617.73, 22480.50, 22310.00, "11/21"),
-                    format_market_metric("🔌 필라델피아 반도체", "^SOX", 8408.59, 8310.12, 8195.40, "11/21"),
-                    format_market_metric("🇰🇷 코스피", "^KS11", 4869.96, 4895.10, 4840.20, "11/20"),
-                    format_market_metric("📊 VIX (공포지수)", "^VIX", 35.89, 33.40, 29.80, "11/21"),
+                    "[증시 & 시장폭]",
+                    format_market_metric("🇺🇸 S&P 500", "^GSPC", 6910.39, 6865.20, 6820.10, "11/21 종가", prev_20d=6750.0, ma_200=6520.0, high_52w=6940.0),
+                    format_market_metric("🇺🇸 S&P500 동일가중", "RSP", 184.20, 183.70, 182.90, "11/21 종가", prev_20d=181.50, ma_200=176.00, high_52w=186.50),
+                    format_market_metric("💻 나스닥", "^IXIC", 22617.73, 22480.50, 22310.00, "11/21 종가", prev_20d=22010.0, ma_200=20850.0, high_52w=22800.0),
+                    format_market_metric("🧩 러셀 2000 (IWM)", "IWM", 232.40, 231.90, 230.10, "11/21 종가", prev_20d=227.50, ma_200=219.00, high_52w=238.00),
+                    format_market_metric("🔌 필라델피아 반도체", "^SOX", 8408.59, 8310.12, 8195.40, "11/21 종가", prev_20d=8050.0, ma_200=7450.0, high_52w=8520.0),
+                    format_market_metric("🇰🇷 코스피", "^KS11", 4869.96, 4895.10, 4840.20, "11/20 종가", prev_20d=4790.0, ma_200=4510.0, high_52w=4930.0),
+                    format_market_metric("🇰🇷 MSCI 한국 ETF", "EWY", 68.45, 67.80, 66.90, "11/21 종가", prev_20d=65.80, ma_200=63.20, high_52w=69.50),
+                    "- 📐 시장폭 (RSP/S&P500 상대강도): 1D -0.38% | 5D -0.60% (대형주 쏠림)",
                 ]
             ),
             "\n".join(
                 [
-                    "[금리]",
-                    format_market_metric("🇺🇸 미 국채 10년물", "US10Y", 4.92, 5.04, 5.15, "11/20"),
-                    format_market_metric("🇺🇸 미 국채 2년물", "US2Y", 4.63, 4.76, 4.82, "11/20"),
+                    "[섹터 로테이션 (미국)]",
+                    format_market_metric("⚙️ 기술 (XLK)", "XLK", 248.30, 245.90, 242.10, "11/21 종가", prev_20d=238.0, ma_200=224.0, high_52w=250.0),
+                    format_market_metric("🏦 금융 (XLF)", "XLF", 49.80, 49.95, 49.40, "11/21 종가", prev_20d=48.60, ma_200=45.90, high_52w=50.50),
+                    format_market_metric("⛽ 에너지 (XLE)", "XLE", 91.20, 90.40, 89.10, "11/21 종가", prev_20d=87.80, ma_200=86.40, high_52w=94.00),
+                    format_market_metric("🛡️ 유틸리티 (XLU)", "XLU", 78.10, 78.50, 77.90, "11/21 종가", prev_20d=77.20, ma_200=74.80, high_52w=80.20),
+                ]
+            ),
+            "\n".join(
+                [
+                    "[금리 & 변동성]",
+                    format_market_metric("🇺🇸 미 국채 10년물", "US10Y", 4.92, 5.04, 5.15, "11/20 마감·미갱신(직전일)", prev_20d=4.85),
+                    format_market_metric("🇺🇸 미 국채 2년물", "US2Y", 4.63, 4.76, 4.82, "11/20 마감·미갱신(직전일)", prev_20d=4.68),
                     format_yield_spread(4.92, 5.04, 4.63, 4.76, label="10Y-2Y 금리차") or "",
+                    format_market_metric("💧 물가연동채 (TIP)", "TIP", 107.80, 107.40, 107.10, "11/21 종가", prev_20d=106.90, ma_200=106.10, high_52w=108.90),
+                    format_market_metric("📊 주식 변동성 (VIX)", "^VIX", 35.89, 33.40, 29.80, "11/21 종가", prev_20d=21.50, pct_rank_1y=94.0),
+                    format_market_metric("📉 채권 변동성 (MOVE)", "^MOVE", 118.40, 114.20, 109.50, "11/21 종가", prev_20d=102.0, pct_rank_1y=82.0),
+                ]
+            ),
+            "\n".join(
+                [
+                    "[크레딧 (신용 리스크)]",
+                    format_market_metric("⚠️ 하이일드 채권 (HYG)", "HYG", 78.90, 79.15, 79.40, "11/21 종가", prev_20d=79.60, ma_200=78.40, high_52w=80.20),
+                    format_market_metric("🏛️ 투자등급 채권 (LQD)", "LQD", 108.20, 108.10, 107.90, "11/21 종가", prev_20d=107.80, ma_200=107.50, high_52w=110.40),
+                    "- 📐 크레딧 (HYG/LQD 상대강도): 1D -0.41% | 5D -0.90% (안전선호·신용경계)",
                 ]
             ),
             "\n".join(
                 [
                     "[외환]",
-                    format_market_metric("💵 달러 인덱스 (DXY)", "DX-Y.NYB", 103.81, 103.42, 102.95, "11/21"),
-                    format_market_metric("🇰🇷 원/달러 환율", "KRW=X", 1337.80, 1341.20, 1348.50, "11/21"),
+                    format_market_metric("💵 달러 인덱스 (DXY)", "DX-Y.NYB", 103.81, 103.42, 102.95, "KST 11/22 07:12 실시간", prev_20d=102.10, ma_200=103.20, high_52w=106.50),
+                    format_market_metric("🇰🇷 원/달러 환율", "KRW=X", 1337.80, 1341.20, 1348.50, "KST 11/22 07:12 실시간", prev_20d=1352.00, ma_200=1345.00, high_52w=1395.00),
+                    format_market_metric("🇯🇵 달러/엔 환율", "JPY=X", 153.40, 152.90, 151.80, "KST 11/22 07:12 실시간", prev_20d=150.20, ma_200=149.80, high_52w=158.00),
+                    format_market_metric("🇨🇳 달러/위안 (역내)", "CNY=X", 7.21, 7.20, 7.18, "KST 11/22 07:12 실시간", prev_20d=7.16, ma_200=7.19, high_52w=7.28),
                 ]
             ),
             "\n".join(
                 [
                     "[원자재 & 위험자산]",
-                    format_market_metric("🛢️ WTI 국제유가", "CL=F", 83.41, 81.90, 79.80, "11/21"),
-                    format_market_metric("🥇 금 선물", "GC=F", 3515.40, 3492.00, 3440.10, "11/21"),
-                    format_market_metric("₿ 비트코인 (BTC)", "BTC-USD", 60906.0, 61450.0, 63200.0, "11/22"),
+                    format_market_metric("🛢️ WTI 국제유가", "CL=F", 83.41, 81.90, 79.80, "KST 11/22 07:12 실시간", prev_20d=76.50, ma_200=75.20, high_52w=86.90),
+                    format_market_metric("🥇 금 선물", "GC=F", 3515.40, 3492.00, 3440.10, "KST 11/22 07:12 실시간", prev_20d=3360.0, ma_200=3120.0, high_52w=3520.0),
+                    format_market_metric("🔩 구리 선물", "HG=F", 4.42, 4.45, 4.48, "KST 11/22 07:12 실시간", prev_20d=4.52, ma_200=4.35, high_52w=4.78),
+                    format_market_metric("₿ 비트코인 (BTC)", "BTC-USD", 60906.0, 61450.0, 63200.0, "KST 11/22 07:12 실시간", prev_20d=65400.0, ma_200=62100.0, high_52w=73500.0),
+                    "- 📐 구리/금 비율 (HG/GC): 1D -1.33% | 5D -3.45% (안전자산 우위)",
                 ]
             ),
         ]
@@ -1431,38 +1673,39 @@ def _build_sample_market_summary() -> str:
 
 
 def _build_sample_report_body(mode: str) -> str:
-    """API 키 없이 --dry-run 실행 시 사용할 샘플 HTML 본문을 반환합니다."""
+    """API 키 없이 --dry-run 실행 시 사용할 샘플 IB HTML 본문을 반환합니다."""
     if mode == "weekly":
         return (
-            "<b>1. ⚡ 지난주 시장 3줄 요약</b>\n"
-            "- 미 국채 10년물 금리(-23bp)와 2년물 금리(-19bp)가 동반 하락하는 가운데 VIX가 상승하며 성장주 변동성이 확대됐습니다.\n"
-            "- 장단기 금리차(10Y-2Y)는 +0.29%p(+1.0bp) 정상 상태를 유지하며 완만한 스티프닝 흐름을 보였습니다.\n"
-            "- 반도체 지수는 견조했으나 변동성 경계로 국내 증시는 숨고르기를 거쳤습니다.\n\n"
-            "<b>2. 📊 자산군별 주간 흐름 &amp; 매크로 진단</b>\n"
-            "- 달러 강세(DXY 5D +0.8%)와 안전자산(금 +2.2%) 강세 속에 비트코인(-3.6%)은 조정을 받았습니다.\n"
-            "- 반대 시나리오: 유가 상승세가 이어질 경우 완화되던 장기물 금리가 다시 반등할 여지가 있습니다.\n\n"
-            "<b>3. 🗓️ 이번 주 주목할 이슈 &amp; 관전 포인트</b>\n"
-            "- 연준 인사들의 물가·금리 발언 톤, 달러 인덱스 104선 돌파 여부, 국내 수출주 수급 확인.\n\n"
-            "<b>4. 🧭 이번 주 포트폴리오 점검 &amp; 리스크 체크</b>\n"
-            "- VIX가 30선을 웃도는 변동성 구간에서 내 현금성 자산과 채권 듀레이션 비중은 적절한가요?\n"
-            "<tg-spoiler>체크 포인트: 변동성 급등기에는 레버리지 축소 + 분할 리밸런싱 기준(예: 현금 15~20% 확보 여부)을 사전에 점검하는 것이 유효합니다.</tg-spoiler>"
+            "<b>1. ⚡ 주간 매크로 레짐 &amp; 핵심 요약</b>\n"
+            "- 현재 레짐: 변동성 확대 속 방어적 성장주 쏠림(Risk-Off 경계).\n"
+            "- 미국 증시는 S&amp;P 500(5D +1.3%)과 SOX(5D +2.6%)가 200MA 위를 지켰으나 VIX(35.89, 1Y 94%백분위) 급등으로 경계감이 확대됐습니다.\n"
+            "- 구리/금 비율(-3.45%) 및 HYG/LQD(-0.90%) 동반 하락은 실물 경기·신용 리스크 축소 신호로 해석됩니다.\n\n"
+            "<b>2. 📊 크로스-애셋 · 시장폭 · 크레딧 정밀 진단</b>\n"
+            "- 시장폭(RSP/S&amp;P500 5D -0.60%)과 러셀2000 부진은 지수 상승이 대형 기술주(XLK)에 편중돼 있음을 시사합니다.\n"
+            "- 리스크 요인: 유가(WTI 5D +4.5%) 강세가 장기물 금리 재반등을 자극할 경우 고밸류 기술주 멀티플 압박이 커질 수 있습니다.\n\n"
+            "<b>3. 🗓️ 이번 주 정책 · 거시 핵심 변수</b>\n"
+            "- 연준·한국은행 1차 정책 메시지 톤, 유가 상단 돌파 여부, 하이일드 스프레드 추가 확대 여부를 주시해야 합니다.\n\n"
+            "<b>4. 🎯 주간 시나리오 트리거 &amp; 포지셔닝 체크</b>\n"
+            "- Base Case: VIX 30선 안착 전까지 대형 우량주·단기채 중심 방어적 유지 / 무효화 조건: HYG/LQD 반등 및 VIX 25 하회.\n"
+            "<tg-spoiler>체크 포인트: 1) HYG/LQD 비율의 5D 플러스 전환 여부 2) WTI 85달러 상향 돌파 시 인플레 헤지 비중 점검 3) EWY 대비 코스피 갭 보정</tg-spoiler>"
         )
 
     return (
-        "<b>1. ⚡ 3줄 핵심 요약</b>\n"
-        "- 미국 증시는 반도체 견조세 속에 올랐으나 VIX 상승(35.89) 부담이 상존했습니다.\n"
-        "- 미 국채 10년물(-12.0bp)과 2년물(-13.0bp)이 동반 하락하며 10Y-2Y 금리차는 +0.29%p(+1.0bp)를 기록했습니다.\n"
-        "- DXY 강세(103.81)에도 원/달러는 1,337원대 흐름으로 전일 코스피 마감 이후 대외 변수를 주시해야 합니다.\n\n"
-        "<b>2. 🌍 글로벌 매크로 &amp; 인과관계</b>\n"
-        "- VIX 급등으로 안전자산 선호(국채·금 매수)가 유입되며 미 국채 금리가 하락(4.92%)했습니다.\n"
-        "- 반대 시나리오: 유가 상승(WTI +1.84%)이 인플레이션 경계를 자극하면 금리가 재상승할 수 있습니다.\n\n"
-        "<b>3. 🇰🇷 국내 시장 &amp; 자산군별 체크포인트</b>\n"
-        "- 필라델피아 반도체 강세는 국내 대형 수출주에 우호적이나, VIX 35대 경계감으로 변동성 관리가 필요합니다.\n\n"
-        "<b>4. 📰 오늘의 핵심 뉴스 브리핑</b>\n"
-        "- 유가·변동성 확대 → 투자자 관점: 장기채 vs 단기채 듀레이션 조절 점검\n\n"
-        "<b>5. 💡 오늘의 투자 인사이트 &amp; 점검 질문</b>\n"
-        "- 원/달러 환율 변동성과 달러 인덱스(DXY)의 방향이 엇갈릴 때 내 포트폴리오의 환노출 비중은 적절한가요?\n"
-        "<tg-spoiler>체크 포인트: 미국 주식/ETF 보유 비중이 높다면 원화 강세 전환 시 환차손이 발생할 수 있으므로, 원화 자산과 달러 자산의 목표 비율을 미리 정해 두는 것이 좋습니다.</tg-spoiler>"
+        "<b>1. ⚡ Executive Summary &amp; 매크로 레짐 진단</b>\n"
+        "- 매크로 레짐: 빅테크 주도의 제한적 Risk-On 이면에 신용·변동성 경계가 동반된 '과도기적 경계 장세'입니다.\n"
+        "- S&amp;P 500(+0.66%)·나스닥(+0.61%)·SOX(+1.19%)가 상승했으나 VIX(35.89, 1Y 94%백분위)와 MOVE(118.40)가 동시에 상승했습니다.\n"
+        "- EWY(+0.96%) 강세와 원/달러 안정(1,337.80 실시간)은 전일 코스피(-0.51%) 대비 우호적 출발 여건을 시사합니다.\n\n"
+        "<b>2. 🔀 크로스-애셋 인과관계 &amp; 괴리(Divergence) 점검</b>\n"
+        "- 핵심 괴리: 주가 지수 상승에도 불구하고 시장폭(RSP/S&amp;P500 -0.38%)과 크레딧(HYG/LQD -0.41%)이 동반 약세로 엇박자를 보였습니다.\n"
+        "- 안전자산 선호로 금(+0.67%)과 국채 매수(10Y -12.0bp)가 유입되며 구리/금 비율(-1.33%)도 경기 방어 쪽으로 기울었습니다.\n\n"
+        "<b>3. 🎯 시나리오 &amp; 핵심 트리거 (Base vs Risk Case)</b>\n"
+        "- Base Case: 대형 기술주·수출주 중심 압축 대응, 듀레이션은 중립 유지.\n"
+        "- Risk Case 트리거: MOVE 125 돌파 또는 HYG/LQD 추가 하락(-1% 이상) 시 주식 베타 축소 및 현금/단기채 비중 상향.\n\n"
+        "<b>4. 🇰🇷 한국 시장 전이 경로 &amp; 수급 체크</b>\n"
+        "- SOX(+1.19%)와 EWY(+0.96%) 강세, 원/달러 1,337원대 하락(원화 강세)은 외국인 현·선물 순매수 유입에 우호적이나 VIX 고점이 상단을 제한할 수 있습니다.\n\n"
+        "<b>5. 📰 핵심 뉴스 · 정책 시그널 &amp; 금일 체크리스트</b>\n"
+        "- 금융위기 확률 경고 및 기술 인프라 이슈 → 변동성 프리미엄 지속, 크레딧 스프레드 연동 점검 필요.\n"
+        "<tg-spoiler>금일 체크리스트: 1) 장 초반 외국인 반도체 현물·선물 동반 순매수 여부 2) 원/달러 1,335원 하향 안착 여부 3) 아시아장 미 국채 금리 선물 흐름</tg-spoiler>"
     )
 
 
@@ -1503,7 +1746,7 @@ def run_pipeline(
     else:
         print("1️⃣ 글로벌 및 국내 매크로 마켓 데이터 수집 중...")
         market_summary = get_market_data()
-        print("2️⃣ CNBC · 연합뉴스 · 한국경제 · Google News 최신 기사 수집 중...")
+        print("2️⃣ 연준·한은 · CNBC · 연합뉴스 · 한국경제 · Google News 최신 기사 수집 중...")
         news_summary = collect_all_news(mode=resolved_mode)
 
     prompt = build_investor_prompt(date_str, market_summary, news_summary, mode=resolved_mode)
