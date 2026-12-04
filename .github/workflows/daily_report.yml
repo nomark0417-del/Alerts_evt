@@ -43,3 +43,21 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           EMAIL_TO: ${{ vars.EMAIL_TO }}
         run: python main.py --mode "${{ inputs.mode || 'auto' }}"
+      - name: Notify Telegram on failure
+        if: failure()
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPORT_MODE: ${{ inputs.mode || 'auto' }}
+        run: |
+          if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets missing; skipping failure alert."
+            exit 0
+          fi
+          TOKEN="${TELEGRAM_TOKEN#bot}"
+          MSG="⚠️ Daily Finance Report 실행 실패 (mode: ${REPORT_MODE})%0A로그 확인: ${RUN_URL}"
+          curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            -d "text=${MSG}" \
+            -d "disable_web_page_preview=true" || true

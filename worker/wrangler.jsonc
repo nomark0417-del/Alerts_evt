@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "alerts-evt-bot",
+  "account_id": "00423d3d0067ff80d32dcb897808adf4",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-22",
   "compatibility_flags": ["nodejs_compat"],

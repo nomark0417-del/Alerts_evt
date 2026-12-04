@@ -164,6 +164,40 @@ describe("worker routes", () => {
         report: "오늘 아침 브리핑 전문입니다.",
       },
     });
+
+    const unauthRecent = await worker.fetch(
+      new Request("https://bot.test/recent-reports?days=7", {
+        headers: { "X-Report-Sync-Secret": "wrong" },
+      }),
+      env,
+      ctx,
+    );
+    expect(unauthRecent.status).toBe(401);
+
+    const todayKstIso = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+    await env.REPORT_KV.put(
+      `report:${todayKstIso}`,
+      JSON.stringify({
+        date: "테스트 리포트",
+        mode: "daily",
+        market_summary: "S&P 500",
+        news_summary: "뉴스",
+        report: "1. ⚡ 주간 아카이브 테스트",
+        synced_at: new Date().toISOString(),
+      }),
+    );
+
+    const validRecent = await worker.fetch(
+      new Request("https://bot.test/recent-reports?days=7", {
+        headers: { "X-Report-Sync-Secret": "super-secret-sync-token" },
+      }),
+      env,
+      ctx,
+    );
+    expect(validRecent.status).toBe(200);
+    const recentBody = (await validRecent.json()) as { ok: boolean; reports: Array<{ date: string }> };
+    expect(recentBody.ok).toBe(true);
+    expect(recentBody.reports.some((r) => r.date === "테스트 리포트")).toBe(true);
   });
 
   it("authenticates webhook secret, ignores unauthorized chats, and answers /리포트", async () => {

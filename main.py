@@ -937,12 +937,124 @@ def _format_news_entry(
     return header
 
 
+_NEWS_NOISE_KEYWORDS: Tuple[str, ...] = (
+    "[게시판]",
+    "[인사]",
+    "[부고]",
+    "[동정]",
+    "[알림]",
+    "투자클래스",
+    "고객 초청",
+    "세미나 개최",
+    "이벤트 개최",
+    "경제교육대상",
+    "교육용 화폐",
+    "추징",
+    "지방세",
+    "장학금",
+    "봉사활동",
+    "경품",
+    "프로모션",
+    "co-founder",
+    "fires co-founder",
+    "advice for most",
+)
+
+_MACRO_HIGH_KEYWORDS: Tuple[str, ...] = (
+    "연준",
+    "fed",
+    "fomc",
+    "파월",
+    "powell",
+    "warsh",
+    "한은",
+    "한국은행",
+    "금통위",
+    "기준금리",
+    "국채",
+    "treasury",
+    "yield",
+    "cpi",
+    "pce",
+    "인플레",
+    "inflation",
+    "고용",
+    "payrolls",
+    "jobs report",
+    "unemployment",
+    "실업률",
+    "gdp",
+    "pmi",
+    "ism",
+    "관세",
+    "tariff",
+    "ecb",
+    "boj",
+    "환율",
+    "달러",
+    "엔화",
+    "위안",
+    "긴축",
+    "tightening",
+)
+
+_MACRO_MEDIUM_KEYWORDS: Tuple[str, ...] = (
+    "코스피",
+    "나스닥",
+    "s&p",
+    "증시",
+    "반도체",
+    "칩 규제",
+    "ai capex",
+    "유가",
+    "oil",
+    "opec",
+    "금값",
+    "gold",
+    "구리",
+    "bitcoin",
+    "비트코인",
+    "크레딧",
+    "스프레드",
+    "외국인",
+    "수급",
+    "실적",
+    "earnings",
+    "유동성",
+    "경기",
+    "침체",
+    "recession",
+    "수출",
+    "무역",
+    "금리",
+)
+
+
+def _is_noise_news(title: str, summary: str = "") -> bool:
+    """게시판·행사·지자체 단신·비매크로 가십성 기사를 필터링합니다."""
+    blob = f"{title} {summary}".lower()
+    return any(kw in blob for kw in _NEWS_NOISE_KEYWORDS)
+
+
+def _score_macro_relevance(title: str, summary: str = "") -> int:
+    """매크로·통화정책·시장 핵심 키워드 기반으로 기사 관련성 점수를 계산합니다."""
+    blob = f"{title} {summary}".lower()
+    score = 0
+    for kw in _MACRO_HIGH_KEYWORDS:
+        if kw in blob:
+            score += 2
+    for kw in _MACRO_MEDIUM_KEYWORDS:
+        if kw in blob:
+            score += 1
+    return score
+
+
 def get_naver_news(
-    display: int = 6,
+    display: int = 10,
     cutoff: Optional[datetime] = None,
     seen_keys: Optional[Set[str]] = None,
 ) -> List[str]:
-    """네이버 뉴스 검색 API가 설정된 경우 최신순(sort=date) 핵심 기사를 수집합니다."""
+    """네이버 뉴스 검색 API가 설정된 경우 노이즈 제거 및 매크로 관련성 정렬 후 핵심 기사를 수집합니다."""
     if not NAVER_CLIENT_ID or not NAVER_CLIENT_SECRET:
         return []
 
@@ -962,7 +1074,7 @@ def get_naver_news(
         response.raise_for_status()
         items = response.json().get("items", [])
 
-        candidates: List[Tuple[Optional[datetime], str, str, str]] = []
+        candidates: List[Tuple[int, float, Optional[datetime], str, str, str]] = []
         for item in items:
             title = clean_html_text(item.get("title", ""))
             if not title:
@@ -973,10 +1085,18 @@ def get_naver_news(
             desc = clean_html_text(item.get("description", ""))
             if desc and _normalize_title_key(desc) == _normalize_title_key(title):
                 desc = ""
-            candidates.append((pub_dt, "네이버 뉴스", title, _truncate_summary(desc) if desc else ""))
+            if _is_noise_news(title, desc):
+                continue
+            score = _score_macro_relevance(title, desc)
+            ts = pub_dt.timestamp() if pub_dt else 0.0
+            candidates.append(
+                (score, ts, pub_dt, "네이버 뉴스", title, _truncate_summary(desc) if desc else "")
+            )
+
+        candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
 
         results: List[str] = []
-        for pub_dt, src, title, summary in candidates:
+        for _, _, pub_dt, src, title, summary in candidates:
             key = _normalize_title_key(title)
             if seen_keys is not None:
                 if not key or key in seen_keys:
@@ -995,7 +1115,7 @@ def get_rss_news(
     cutoff: datetime,
     seen_keys: Optional[Set[str]] = None,
 ) -> List[List[str]]:
-    """각 RSS 피드별로 최신(cutoff 이내) 경제 헤드라인과 요약을 수집합니다."""
+    """각 RSS 피드별로 최신(cutoff 이내) 경제 헤드라인을 노이즈 필터·매크로 스코어링 후 수집합니다."""
     per_feed_lists: List[List[str]] = []
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
@@ -1006,10 +1126,10 @@ def get_rss_news(
             resp.raise_for_status()
             root = ET.fromstring(resp.content)
 
-            fresh: List[Tuple[datetime, str, str]] = []
-            older: List[Tuple[Optional[datetime], str, str]] = []
+            fresh: List[Tuple[int, datetime, str, str]] = []
+            older: List[Tuple[int, Optional[datetime], str, str]] = []
 
-            for item in root.findall(".//item")[:20]:
+            for item in root.findall(".//item")[:25]:
                 title = clean_html_text(item.findtext("title", default=""))
                 if not title:
                     continue
@@ -1022,19 +1142,31 @@ def get_rss_news(
                     if raw_desc and _normalize_title_key(raw_desc) != _normalize_title_key(title):
                         summary = _truncate_summary(raw_desc)
 
-                if pub_dt is not None and pub_dt >= cutoff:
-                    fresh.append((pub_dt, title, summary))
-                else:
-                    older.append((pub_dt, title, summary))
+                if not strict_cutoff and _is_noise_news(title, summary):
+                    continue
 
-            fresh.sort(key=lambda row: row[0], reverse=True)
-            selected: List[Tuple[Optional[datetime], str, str]] = list(fresh[:max_items])
+                score = 100 if strict_cutoff else _score_macro_relevance(title, summary)
+                if pub_dt is not None and pub_dt >= cutoff:
+                    fresh.append((score, pub_dt, title, summary))
+                else:
+                    older.append((score, pub_dt, title, summary))
+
+            fresh.sort(key=lambda row: (row[0], row[1].timestamp()), reverse=True)
+            selected: List[Tuple[Optional[datetime], str, str]] = [
+                (pub_dt, title, summary) for _, pub_dt, title, summary in fresh[:max_items]
+            ]
             if not selected and not strict_cutoff:
                 older.sort(
-                    key=lambda row: row[0] or datetime.min.replace(tzinfo=timezone.utc),
+                    key=lambda row: (
+                        row[0],
+                        row[1].timestamp() if row[1] is not None else 0.0,
+                    ),
                     reverse=True,
                 )
-                selected = older[: min(2, max_items)]
+                selected = [
+                    (pub_dt, title, summary)
+                    for _, pub_dt, title, summary in older[: min(2, max_items)]
+                ]
 
             for pub_dt, title, summary in selected:
                 key = _normalize_title_key(title)
@@ -1198,17 +1330,29 @@ def build_investor_prompt(
         if calendar_summary
         else ""
     )
+    continuity_label = (
+        "지난 주간 리포트 흐름 (5일치 아카이브)"
+        if mode == "weekly"
+        else "전일 리포트 요약 (View Continuity)"
+    )
     continuity_block = (
-        f"\n[전일 리포트 요약 (View Continuity)]\n{previous_report_context}\n"
+        f"\n[{continuity_label}]\n{previous_report_context}\n"
         if previous_report_context
         else ""
     )
-    continuity_rule = (
-        "\n6. 전일 뷰 연속성(View Delta): 위 [전일 리포트 요약]과 오늘 지표·뉴스를 대조해, "
-        "섹션 1 안에 '🔄 전일 뷰 대비 변화' 1줄로 어제 가설/트리거가 강화되었는지 또는 수정이 필요한지 명시하세요."
-        if previous_report_context
-        else ""
-    )
+    if previous_report_context:
+        if mode == "weekly":
+            continuity_rule = (
+                "\n6. 주간 내러티브 복기(Weekly View Evolution): 위 [지난 주간 리포트 흐름]과 주간 지표를 대조해, "
+                "섹션 1 안에 '🔄 주간 뷰 전개' 1~2줄로 지난 일주일간 시장의 핵심 내러티브와 가설이 어떻게 변화했는지 짚어주세요."
+            )
+        else:
+            continuity_rule = (
+                "\n6. 전일 뷰 연속성(View Delta): 위 [전일 리포트 요약]과 오늘 지표·뉴스를 대조해, "
+                "섹션 1 안에 '🔄 전일 뷰 대비 변화' 1줄로 어제 가설/트리거가 강화되었는지 또는 수정이 필요한지 명시하세요."
+            )
+    else:
+        continuity_rule = ""
 
     common_rules = f"""당신은 글로벌 투자은행(IB) 매크로 리서치 데스크의 수석 전략가입니다.
 단순 뉴스 나열이나 교과서적 기초 설명을 배제하고, 자산군 간 크로스-애셋 인과관계·레짐 변화·수치 기반 트리거와 한국 시장 전이 경로를 압축적으로 제시하는 기관 수준의 모닝 전략 노트를 작성하세요. (특정 개별 종목 매수·매도 리딩은 금지하며, 자산군·스타일·리스크 관리 관점의 의사결정 근거를 제공합니다.)
@@ -1739,19 +1883,54 @@ def send_telegram_message(
     return all_success
 
 
-def fetch_previous_report_from_worker(current_date_str: str) -> str:
+def _extract_report_excerpt(report_text: str, limit: int) -> str:
+    """저장된 리포트 전문에서 AI 분석 본문('1. ⚡' 이후)을 지정 길이로 발췌합니다."""
+    body_start = report_text.find("1. ⚡")
+    excerpt = report_text[body_start:] if body_start != -1 else report_text
+    if len(excerpt) > limit:
+        return excerpt[: limit - 3].rstrip() + "..."
+    return excerpt
+
+
+def fetch_previous_report_from_worker(current_date_str: str, mode: str = "daily") -> str:
     """
-    Cloudflare Worker(/latest-report)에서 직전 리포트를 조회해 전일 뷰 연속성(View Continuity) 컨텍스트를 반환합니다.
-    당일 재실행으로 날짜가 동일하거나 Worker 미설정/미배포 시 빈 문자열을 반환합니다.
+    Cloudflare Worker에서 직전 리포트(daily: /latest-report, weekly: /recent-reports?days=7)를 조회해
+    뷰 연속성(View Continuity) 컨텍스트를 반환합니다.
     """
     if not WORKER_SYNC_URL or not REPORT_SYNC_SECRET:
         return ""
 
-    latest_url = re.sub(r"/sync-report/?$", "/latest-report", WORKER_SYNC_URL.rstrip("/"))
-    if latest_url == WORKER_SYNC_URL.rstrip("/"):
-        latest_url = WORKER_SYNC_URL.rstrip("/") + "/latest-report"
-
+    base_url = re.sub(r"/sync-report/?$", "", WORKER_SYNC_URL.rstrip("/"))
     headers = {"X-Report-Sync-Secret": REPORT_SYNC_SECRET}
+
+    if mode == "weekly":
+        recent_url = f"{base_url}/recent-reports?days=7"
+        try:
+            resp = requests.get(recent_url, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                reports = data.get("reports") if isinstance(data, dict) else None
+                if isinstance(reports, list):
+                    entries: List[str] = []
+                    for item in reports:
+                        if not isinstance(item, dict):
+                            continue
+                        item_date = str(item.get("date") or "").strip()
+                        item_text = str(item.get("report") or "").strip()
+                        if not item_text or item_date == current_date_str:
+                            continue
+                        entries.append(
+                            f"[{item_date}]\n{_extract_report_excerpt(item_text, 420)}"
+                        )
+                        if len(entries) >= 5:
+                            break
+                    if entries:
+                        print(f"✅ Worker에서 지난 주간 아카이브 {len(entries)}일치 로드 완료!")
+                        return "\n\n".join(entries)
+        except Exception as exc:
+            print(f"ℹ️ Worker 주간 아카이브 조회 참고: {exc}")
+
+    latest_url = f"{base_url}/latest-report"
     try:
         resp = requests.get(latest_url, headers=headers, timeout=10)
         if resp.status_code != 200:
@@ -1766,11 +1945,7 @@ def fetch_previous_report_from_worker(current_date_str: str) -> str:
         if not prev_text or prev_date == current_date_str:
             return ""
 
-        # 지표 헤더 이후 AI 본문 위주로 1,200자 발췌해 토큰 효율 유지
-        body_start = prev_text.find("1. ⚡")
-        excerpt = prev_text[body_start:] if body_start != -1 else prev_text
-        if len(excerpt) > 1200:
-            excerpt = excerpt[:1197].rstrip() + "..."
+        excerpt = _extract_report_excerpt(prev_text, 1200)
         print(f"✅ Worker에서 직전 리포트({prev_date}) 컨텍스트 로드 완료!")
         return f"직전 리포트 기준일: {prev_date}\n{excerpt}"
     except Exception as exc:
@@ -2180,7 +2355,7 @@ def run_pipeline(
         news_summary = collect_all_news(mode=resolved_mode)
         print("📅 주요 경제 캘린더(KST) 및 직전 리포트 컨텍스트 확인 중...")
         calendar_summary = get_economic_calendar(mode=resolved_mode)
-        previous_report_context = fetch_previous_report_from_worker(date_str)
+        previous_report_context = fetch_previous_report_from_worker(date_str, mode=resolved_mode)
 
     prompt = build_investor_prompt(
         date_str,

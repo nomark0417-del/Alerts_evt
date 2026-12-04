@@ -240,6 +240,26 @@ export default {
         return Response.json({ ok: true, report: latestReport ?? null });
       }
 
+      if (request.method === "GET" && url.pathname === "/recent-reports") {
+        const provided = request.headers.get("X-Report-Sync-Secret");
+        if (!(await verifySecret(provided, env.REPORT_SYNC_SECRET))) {
+          return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+        }
+        const rawDays = Number.parseInt(url.searchParams.get("days") || "7", 10);
+        const days = Number.isFinite(rawDays) ? Math.min(Math.max(rawDays, 1), 14) : 7;
+        const nowKstMs = Date.now() + 9 * 3600 * 1000;
+        const dateKeys: string[] = [];
+        for (let i = 0; i < days; i += 1) {
+          const iso = new Date(nowKstMs - i * 24 * 3600 * 1000).toISOString().slice(0, 10);
+          dateKeys.push(`report:${iso}`);
+        }
+        const fetched = await Promise.all(
+          dateKeys.map((key) => env.REPORT_KV.get<StoredReport>(key, "json")),
+        );
+        const reports = fetched.filter((item): item is StoredReport => Boolean(item));
+        return Response.json({ ok: true, reports });
+      }
+
       if (request.method === "POST" && url.pathname === "/webhook") {
         const providedSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
         if (!(await verifySecret(providedSecret, env.WEBHOOK_SECRET))) {
