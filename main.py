@@ -62,6 +62,7 @@ def _clean_env(key: str, default: str = "") -> str:
 TELEGRAM_TOKEN = _clean_env("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = _clean_env("TELEGRAM_CHAT_ID")
 GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
+FRED_API_KEY = _clean_env("FRED_API_KEY")
 NAVER_CLIENT_ID = _clean_env("NAVER_CLIENT_ID")
 NAVER_CLIENT_SECRET = _clean_env("NAVER_CLIENT_SECRET")
 GEMINI_MODEL = _clean_env("GEMINI_MODEL")
@@ -157,7 +158,8 @@ MARKET_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
     ),
 ]
 
-RATE_TICKERS = {"^TNX", "^IRX", "US10Y", "US2Y"}
+RATE_TICKERS = {"^TNX", "^IRX", "US10Y", "US2Y", "US10Y_REAL", "US10Y_BEI", "HY_OAS"}
+ECONOMIC_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 VOLATILITY_TICKERS = {"^VIX", "^MOVE"}
 CONTINUOUS_TICKERS = {"DX-Y.NYB", "KRW=X", "JPY=X", "CNY=X", "CL=F", "GC=F", "HG=F", "BTC-USD"}
 US_EQUITY_TICKERS = {
@@ -468,6 +470,86 @@ def get_us_treasury_yields() -> Optional[Dict[str, List[Tuple[date, float]]]]:
         return None
 
 
+def _fetch_treasury_real_csv_year(year: int) -> List[Tuple[datetime, float]]:
+    """미 재무부 공식 일별 실질수익률곡선 CSV에서 지정 연도의 (날짜, 10년 실질금리) 행을 파싱합니다."""
+    url = (
+        f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+        f"daily-treasury-rates.csv/{year}/all"
+        f"?type=daily_treasury_real_yield_curve&field_tdr_date_value={year}&page&_format=csv"
+    )
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    resp = requests.get(url, headers=headers, timeout=10)
+    resp.raise_for_status()
+
+    rows: List[Tuple[datetime, float]] = []
+    reader = csv.DictReader(io.StringIO(resp.text))
+    for row in reader:
+        date_raw = (row.get("Date") or "").strip()
+        y10_raw = (row.get("10 YR") or row.get("10 Yr") or "").strip()
+        if not date_raw or not y10_raw:
+            continue
+        try:
+            dt = datetime.strptime(date_raw, "%m/%d/%Y")
+            rows.append((dt, float(y10_raw)))
+        except ValueError:
+            continue
+    return rows
+
+
+def get_us_treasury_real_yields() -> Optional[List[Tuple[date, float]]]:
+    """미 재무부 공식 CSV에서 10년 실질금리(TIPS) 시계열(시간 오름차순)을 조회합니다."""
+    current_year = datetime.now(KST).year
+    try:
+        rows = _fetch_treasury_real_csv_year(current_year)
+        if len(rows) < 30:
+            try:
+                rows.extend(_fetch_treasury_real_csv_year(current_year - 1))
+            except Exception as exc:
+                print(f"ℹ️ 미 재무부 전년({current_year - 1}) 실질금리 보완 생략: {exc}")
+
+        by_date: Dict[datetime, float] = {dt: val for dt, val in rows}
+        ordered = sorted(by_date.items(), key=lambda item: item[0])
+        if len(ordered) < 2:
+            return None
+        return [(dt.date(), val) for dt, val in ordered]
+    except Exception as exc:
+        print(f"ℹ️ 미 재무부 공식 실질금리 조회 생략: {exc}")
+        return None
+
+
+def get_fred_series(series_id: str, limit: int = 30) -> Optional[List[Tuple[date, float]]]:
+    """FRED_API_KEY가 설정된 경우 공식 FRED JSON API로 거시 시계열(시간 오름차순)을 조회합니다."""
+    if not FRED_API_KEY:
+        return None
+    url = "https://api.stlouisfed.org/fred/series/observations"
+    params = {
+        "series_id": series_id,
+        "api_key": FRED_API_KEY,
+        "file_type": "json",
+        "sort_order": "desc",
+        "limit": limit,
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=10)
+        resp.raise_for_status()
+        observations = resp.json().get("observations", [])
+        rows: List[Tuple[date, float]] = []
+        for obs in observations:
+            raw_val = (obs.get("value") or "").strip()
+            raw_date = (obs.get("date") or "").strip()
+            if not raw_val or raw_val == "." or not raw_date:
+                continue
+            try:
+                rows.append((date.fromisoformat(raw_date), float(raw_val)))
+            except ValueError:
+                continue
+        rows.sort(key=lambda item: item[0])
+        return rows if len(rows) >= 2 else None
+    except Exception as exc:
+        print(f"ℹ️ FRED({series_id}) 조회 참고: {exc}")
+        return None
+
+
 def _expected_us_close_date(now_utc: Optional[datetime] = None) -> date:
     """미국 동부시간(ET) 기준으로 기대되는 가장 최근 미국 정규장 마감일을 반환합니다."""
     ref = now_utc or datetime.now(timezone.utc)
@@ -636,6 +718,57 @@ def _build_rates_section(extra_tickers: Optional[List[Tuple[str, str]]] = None) 
         )
         if spread_line:
             lines.append(spread_line)
+
+        # 미 재무부 공식 10년 실질금리(TIPS) 및 기대인플레이션(BEI = 명목 - 실질) 분해
+        real_series = get_us_treasury_real_yields()
+        if real_series and len(real_series) >= 2:
+            r_dt, r_curr = real_series[-1]
+            _, r_prev = real_series[-2]
+            r_5d = real_series[-6][1] if len(real_series) >= 6 else None
+            r_20d = real_series[-21][1] if len(real_series) >= 21 else None
+            r_as_of = (
+                f"{r_dt.strftime('%m/%d')} 마감·미갱신(직전일)"
+                if r_dt < expected_us
+                else f"{r_dt.strftime('%m/%d')} 마감"
+            )
+            lines.append(
+                format_market_metric(
+                    "🇺🇸 미 국채 10년 실질금리 (TIPS)",
+                    "US10Y_REAL",
+                    r_curr,
+                    r_prev,
+                    r_5d,
+                    r_as_of,
+                    prev_20d=r_20d,
+                )
+            )
+
+            nom_map = {dt: val for dt, val in treasury["US10Y"]}
+            real_map = {dt: val for dt, val in real_series}
+            common_dates = sorted(set(nom_map.keys()) & set(real_map.keys()))
+            if len(common_dates) >= 2:
+                bei_series = [(dt, round(nom_map[dt] - real_map[dt], 2)) for dt in common_dates]
+                b_dt, b_curr = bei_series[-1]
+                _, b_prev = bei_series[-2]
+                b_5d = bei_series[-6][1] if len(bei_series) >= 6 else None
+                b_20d = bei_series[-21][1] if len(bei_series) >= 21 else None
+                b_as_of = (
+                    f"{b_dt.strftime('%m/%d')} 마감·미갱신(직전일)"
+                    if b_dt < expected_us
+                    else f"{b_dt.strftime('%m/%d')} 마감"
+                )
+                lines.append(
+                    format_market_metric(
+                        "🔥 10년 기대인플레이션 (BEI)",
+                        "US10Y_BEI",
+                        b_curr,
+                        b_prev,
+                        b_5d,
+                        b_as_of,
+                        prev_20d=b_20d,
+                    )
+                )
+
         if is_stale:
             tnx_line, _ = _fetch_yfinance_metric("🇺🇸 미 국채 10년물 (Yahoo ^TNX 보완)", "^TNX")
             lines.append(tnx_line)
@@ -718,6 +851,23 @@ def get_market_data() -> str:
             )
             if credit_line:
                 lines.append(credit_line)
+            hy_oas = get_fred_series("BAMLH0A0HYM2", limit=30)
+            if hy_oas and len(hy_oas) >= 2:
+                oas_dt, oas_curr = hy_oas[-1]
+                _, oas_prev = hy_oas[-2]
+                oas_5d = hy_oas[-6][1] if len(hy_oas) >= 6 else None
+                oas_20d = hy_oas[-21][1] if len(hy_oas) >= 21 else None
+                lines.append(
+                    format_market_metric(
+                        "📐 미 하이일드 스프레드 (HY OAS)",
+                        "HY_OAS",
+                        oas_curr,
+                        oas_prev,
+                        oas_5d,
+                        f"{oas_dt.strftime('%m/%d')} FRED",
+                        prev_20d=oas_20d,
+                    )
+                )
         elif group_title == "[원자재 & 위험자산]":
             cu_au_line = _format_ratio_signal(
                 "구리/금 비율 (HG/GC)",
@@ -933,6 +1083,95 @@ def collect_all_news(mode: str = "daily") -> str:
     return "\n\n".join(combined)
 
 
+def get_economic_calendar(mode: str = "daily") -> str:
+    """공개 경제 캘린더 피드에서 최근 경과 및 향후 주요 거시 지표 일정(KST)을 수집합니다."""
+    major_countries = {"USD", "EUR", "JPY", "CNY", "GBP", "KRW", "All"}
+    impact_rank = {"High": 0, "Medium": 1}
+    weekdays = ["월", "화", "수", "목", "금", "토", "일"]
+
+    try:
+        resp = requests.get(
+            ECONOMIC_CALENDAR_URL,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        events = resp.json()
+        if not isinstance(events, list):
+            return ""
+    except Exception as exc:
+        print(f"ℹ️ 경제 캘린더 조회 참고: {exc}")
+        return ""
+
+    now_utc = datetime.now(timezone.utc)
+    past_window = now_utc - timedelta(hours=72 if mode == "weekly" else 24)
+    future_window = now_utc + timedelta(days=7 if mode == "weekly" else 2)
+
+    recent_events: List[Tuple[int, datetime, str]] = []
+    upcoming_events: List[Tuple[int, datetime, str]] = []
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        impact = str(ev.get("impact") or "").strip()
+        country = str(ev.get("country") or "").strip()
+        title = str(ev.get("title") or "").strip()
+        raw_date = str(ev.get("date") or "").strip()
+        if impact not in impact_rank or country not in major_countries or not title or not raw_date:
+            continue
+
+        try:
+            ev_dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+            if ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=timezone.utc)
+            ev_utc = ev_dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+
+        ev_kst = ev_utc.astimezone(KST)
+        ts_label = f"{ev_kst.strftime('%m/%d')}({weekdays[ev_kst.weekday()]}) {ev_kst.strftime('%H:%M')} KST"
+        badge = "🔴" if impact == "High" else "🟠"
+        forecast = str(ev.get("forecast") or "").strip()
+        previous = str(ev.get("previous") or "").strip()
+
+        detail_parts: List[str] = []
+        if forecast:
+            detail_parts.append(f"예상 {forecast}")
+        if previous:
+            detail_parts.append(f"이전 {previous}")
+        detail_str = f" ({' / '.join(detail_parts)})" if detail_parts else ""
+
+        line = f"- {badge} [{ts_label} | {country}] {title}{detail_str}"
+        rank = impact_rank[impact]
+
+        if past_window <= ev_utc <= now_utc:
+            recent_events.append((rank, ev_utc, line))
+        elif now_utc < ev_utc <= future_window:
+            upcoming_events.append((rank, ev_utc, line))
+
+    # 중요도(High 우선) 후 시간순 정렬
+    recent_events.sort(key=lambda row: (row[0], -row[1].timestamp()))
+    upcoming_events.sort(key=lambda row: (row[0], row[1].timestamp()))
+
+    # 선택 후에는 시간순으로 보기 좋게 재정렬
+    selected_recent = sorted(recent_events[:6], key=lambda row: row[1])
+    selected_upcoming = sorted(upcoming_events[:8], key=lambda row: row[1])
+
+    blocks: List[str] = []
+    if selected_recent:
+        blocks.append(
+            "[최근 경과 주요 지표 (예상/이전)]\n" + "\n".join(row[2] for row in selected_recent)
+        )
+    if selected_upcoming:
+        horizon_label = "이번 주" if mode == "weekly" else "향후 48시간"
+        blocks.append(
+            f"[{horizon_label} 예정 주요 일정 (KST)]\n"
+            + "\n".join(row[2] for row in selected_upcoming)
+        )
+
+    return "\n\n".join(blocks)
+
+
 # =====================================================================
 # 3. AI 분석 및 프롬프트 레이어 (Personal Investor Prompt & Gemini API)
 # =====================================================================
@@ -950,8 +1189,27 @@ def build_investor_prompt(
     market_summary: str,
     news_summary: str,
     mode: str = "daily",
+    calendar_summary: str = "",
+    previous_report_context: str = "",
 ) -> str:
     """국내외 IB 매크로 전략가 관점의 텔레그램 HTML 전용 리서치 노트 프롬프트를 생성합니다."""
+    calendar_block = (
+        f"\n[경제 캘린더 (주요 거시 일정 · KST)]\n{calendar_summary}\n"
+        if calendar_summary
+        else ""
+    )
+    continuity_block = (
+        f"\n[전일 리포트 요약 (View Continuity)]\n{previous_report_context}\n"
+        if previous_report_context
+        else ""
+    )
+    continuity_rule = (
+        "\n6. 전일 뷰 연속성(View Delta): 위 [전일 리포트 요약]과 오늘 지표·뉴스를 대조해, "
+        "섹션 1 안에 '🔄 전일 뷰 대비 변화' 1줄로 어제 가설/트리거가 강화되었는지 또는 수정이 필요한지 명시하세요."
+        if previous_report_context
+        else ""
+    )
+
     common_rules = f"""당신은 글로벌 투자은행(IB) 매크로 리서치 데스크의 수석 전략가입니다.
 단순 뉴스 나열이나 교과서적 기초 설명을 배제하고, 자산군 간 크로스-애셋 인과관계·레짐 변화·수치 기반 트리거와 한국 시장 전이 경로를 압축적으로 제시하는 기관 수준의 모닝 전략 노트를 작성하세요. (특정 개별 종목 매수·매도 리딩은 금지하며, 자산군·스타일·리스크 관리 관점의 의사결정 근거를 제공합니다.)
 
@@ -960,19 +1218,19 @@ def build_investor_prompt(
 
 [수집된 마켓 지표]
 {market_summary}
-
+{calendar_block}{continuity_block}
 [수집된 핵심 뉴스 및 1차 정책 소스]
 {news_summary}
 
 [엄격한 작성 원칙]
-1. 환각 금지: 반드시 위 [수집된 마켓 지표]와 [수집된 핵심 뉴스]에 존재하는 수치·사건만 근거로 작성하세요. 입력에 없는 경제지표 발표일, 컨센서스 수치, 기업 실적을 지어내지 마세요.
+1. 환각 금지: 반드시 위 [수집된 마켓 지표], [경제 캘린더], [수집된 핵심 뉴스]에 존재하는 수치·일정·사건만 근거로 작성하세요. 입력에 없는 발표일, 컨센서스 수치, 기업 실적을 지어내지 마세요.
 2. 기준 시점·시차 엄수: 각 지표 끝 라벨([MM/DD 종가], [KST MM/DD HH:MM 실시간], [MM/DD 마감·미갱신(직전일)] 등)을 반드시 확인해 정규장 확정 종가와 24시간 실시간 시세, 미 재무부 금리 미갱신 시 Yahoo ^TNX 보완 수치를 혼동하지 마세요. 특히 한국장(전일 15:30)과 밤사이 미국장·EWY 차이를 구분해 해석하세요.
-3. 다층 시계열·내부 폭 해석: 1D 단기 등락뿐 아니라 5D·1M 추세, 200일 이동평균선(200MA) 괴리, 52주 고점 대비 낙폭(52W고), VIX/MOVE 1Y 백분위, 시장폭(RSP/S&amp;P500), 크레딧(HYG/LQD), 구리/금 비율(HG/GC), 10Y-2Y 금리차를 결합해 추세와 단기 노이즈·괴리(Divergence)를 분리하세요.
+3. 다층 시계열·실질금리 분해·내부 폭 해석: 1D 단기 등락뿐 아니라 5D·1M 추세, 200일 이동평균선(200MA) 괴리, 52주 고점 대비 낙폭(52W고), VIX/MOVE 1Y 백분위, 10년 실질금리(TIPS) vs 기대인플레이션(BEI) 분해, 시장폭(RSP/S&amp;P500), 크레딧(HYG/LQD 및 HY OAS), 구리/금 비율(HG/GC), 10Y-2Y 금리차를 결합해 추세와 단기 노이즈·괴리(Divergence)를 분리하세요.
 4. 텔레그램 HTML 전용 출력:
    - 오직 <b>, <i>, <code>, <tg-spoiler> 태그만 사용하세요.
    - 마크다운 문법(**, ##, *, _, `)은 절대 사용하지 마세요.
    - 본문 내 특수기호 &, <, > 는 HTML 태그를 제외하고 &amp;, &lt;, &gt; 로 쓰거나 한글·화살표(→, ↔, ·, vs)로 대체하세요.
-5. IB 리서치 문체: 불필요한 미사여구나 초보자용 용어 풀이를 생략하고, 모든 주장 옆에 실제 근거 수치를 괄호로 병기해 정보 밀도를 극대화하세요."""
+5. IB 리서치 문체: 불필요한 미사여구나 초보자용 용어 풀이를 생략하고, 모든 주장 옆에 실제 근거 수치를 괄호로 병기해 정보 밀도를 극대화하세요.{continuity_rule}"""
 
     if mode == "weekly":
         structure = """
@@ -1481,6 +1739,45 @@ def send_telegram_message(
     return all_success
 
 
+def fetch_previous_report_from_worker(current_date_str: str) -> str:
+    """
+    Cloudflare Worker(/latest-report)에서 직전 리포트를 조회해 전일 뷰 연속성(View Continuity) 컨텍스트를 반환합니다.
+    당일 재실행으로 날짜가 동일하거나 Worker 미설정/미배포 시 빈 문자열을 반환합니다.
+    """
+    if not WORKER_SYNC_URL or not REPORT_SYNC_SECRET:
+        return ""
+
+    latest_url = re.sub(r"/sync-report/?$", "/latest-report", WORKER_SYNC_URL.rstrip("/"))
+    if latest_url == WORKER_SYNC_URL.rstrip("/"):
+        latest_url = WORKER_SYNC_URL.rstrip("/") + "/latest-report"
+
+    headers = {"X-Report-Sync-Secret": REPORT_SYNC_SECRET}
+    try:
+        resp = requests.get(latest_url, headers=headers, timeout=10)
+        if resp.status_code != 200:
+            print(f"ℹ️ Worker 직전 리포트 조회 생략 (HTTP {resp.status_code})")
+            return ""
+        data = resp.json()
+        prev = data.get("report") if isinstance(data, dict) else None
+        if not isinstance(prev, dict):
+            return ""
+        prev_date = str(prev.get("date") or "").strip()
+        prev_text = str(prev.get("report") or "").strip()
+        if not prev_text or prev_date == current_date_str:
+            return ""
+
+        # 지표 헤더 이후 AI 본문 위주로 1,200자 발췌해 토큰 효율 유지
+        body_start = prev_text.find("1. ⚡")
+        excerpt = prev_text[body_start:] if body_start != -1 else prev_text
+        if len(excerpt) > 1200:
+            excerpt = excerpt[:1197].rstrip() + "..."
+        print(f"✅ Worker에서 직전 리포트({prev_date}) 컨텍스트 로드 완료!")
+        return f"직전 리포트 기준일: {prev_date}\n{excerpt}"
+    except Exception as exc:
+        print(f"ℹ️ Worker 직전 리포트 조회 참고: {exc}")
+        return ""
+
+
 def sync_report_to_worker(
     date_str: str,
     mode: str,
@@ -1529,21 +1826,74 @@ def sync_report_to_worker(
     return False
 
 
+def _build_compact_market_summary(market_summary: str) -> str:
+    """텔레그램 모바일 가독성을 위해 핵심 헤드라인 지표·파생 시그널 위주로 압축합니다. (이메일은 전체 24종 표기)"""
+    keep_keywords = (
+        "⏱️ 수집 기준:",
+        "🇺🇸 S&P 500:",
+        "💻 나스닥:",
+        "🔌 필라델피아 반도체:",
+        "🇰🇷 코스피:",
+        "🇰🇷 MSCI 한국 ETF:",
+        "📐 시장폭",
+        "🇺🇸 미 국채 10년물",
+        "🇺🇸 미 국채 2년물",
+        "📐 10Y-2Y",
+        "📐 10Y-3M",
+        "🇺🇸 미 국채 10년 실질금리",
+        "🔥 10년 기대인플레이션",
+        "📊 주식 변동성 (VIX):",
+        "📉 채권 변동성 (MOVE):",
+        "📐 크레딧 (HYG/LQD",
+        "📐 미 하이일드 스프레드",
+        "💵 달러 인덱스 (DXY):",
+        "🇰🇷 원/달러 환율:",
+        "🛢️ WTI 국제유가:",
+        "🥇 금 선물:",
+        "₿ 비트코인 (BTC):",
+        "📐 구리/금 비율",
+    )
+    compact_blocks: List[str] = []
+    for block in market_summary.split("\n\n"):
+        lines = block.splitlines()
+        if not lines:
+            continue
+        if lines[0].startswith("⏱️ 수집 기준:"):
+            compact_blocks.append(lines[0])
+            continue
+        header = lines[0]
+        kept = [ln for ln in lines[1:] if any(kw in ln for kw in keep_keywords)]
+        if kept:
+            compact_blocks.append("\n".join([header] + kept))
+    return "\n\n".join(compact_blocks) if compact_blocks else market_summary
+
+
 def build_email_html(
     date_str: str,
     mode: str,
     market_summary: str,
     ai_body_html: str,
+    calendar_summary: str = "",
 ) -> str:
-    """텔레그램과 동일한 리포트를 모바일/PC 메일 클라이언트 호환 HTML 뉴스레터로 변환합니다."""
+    """전체 매크로 지표·경제 캘린더·IB 분석 본문을 담은 모바일/PC 호환 풀 HTML 뉴스레터를 생성합니다."""
     if mode == "weekly":
         title = f"{html.escape(date_str)} 주간 매크로 리뷰 &amp; 이번 주 투자 전략"
-        badge = "WEEKLY MACRO REVIEW"
+        badge = "WEEKLY IB MACRO NOTE"
     else:
-        title = f"{html.escape(date_str)} 모닝 매크로 &amp; 투자 브리핑"
-        badge = "DAILY MORNING BRIEFING"
+        title = f"{html.escape(date_str)} 모닝 매크로 &amp; IB 전략 브리핑"
+        badge = "DAILY IB MORNING NOTE"
 
     escaped_market = html.escape(market_summary, quote=False)
+    calendar_card_html = ""
+    if calendar_summary.strip():
+        escaped_cal = html.escape(calendar_summary.strip(), quote=False)
+        calendar_card_html = (
+            '\n      <div style="background-color:#fffbeb;border:1px solid #fde68a;border-radius:8px;'
+            'padding:14px 16px;margin-bottom:20px;">'
+            '\n        <div style="font-size:13px;font-weight:700;color:#92400e;margin-bottom:8px;">🗓️ 주요 경제 캘린더 (KST)</div>'
+            f'\n        <div style="white-space:pre-line;font-size:13px;line-height:1.65;color:#78350f;">{escaped_cal}</div>'
+            "\n      </div>"
+        )
 
     body_html = ai_body_html
     body_html = re.sub(
@@ -1551,7 +1901,7 @@ def build_email_html(
         (
             '<div style="margin:12px 0;padding:12px 14px;background-color:#f0f4ff;'
             'border-left:4px solid #3b66f5;border-radius:6px;color:#1e293b;">'
-            '<strong style="color:#1e3a8a;">💡 체크 포인트 해설</strong><br>'
+            '<strong style="color:#1e3a8a;">💡 핵심 체크리스트</strong><br>'
             r"\1</div>"
         ),
         body_html,
@@ -1574,22 +1924,22 @@ def build_email_html(
 <html lang="ko">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
 <body style="margin:0;padding:0;background-color:#f5f7fa;font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;color:#1f2937;">
-  <div style="max-width:680px;margin:20px auto;background-color:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+  <div style="max-width:720px;margin:20px auto;background-color:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
     <div style="background-color:#111827;color:#ffffff;padding:20px 24px;">
       <div style="font-size:11px;letter-spacing:1.2px;color:#93c5fd;font-weight:700;">{badge}</div>
       <h1 style="margin:6px 0 0;font-size:20px;line-height:1.4;color:#ffffff;">📅 {title}</h1>
     </div>
     <div style="padding:20px 24px;">
       <div style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;margin-bottom:20px;">
-        <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">📊 수집된 매크로 지표 요약</div>
-        <div style="white-space:pre-line;font-size:13px;line-height:1.65;color:#334155;font-family:Consolas,'Malgun Gothic',monospace;">{escaped_market}</div>
-      </div>
+        <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">📊 전체 매크로 지표 대시보드 (1D · 5D · 1M · 200MA · 52W)</div>
+        <div style="white-space:pre-line;font-size:12.5px;line-height:1.65;color:#334155;font-family:Consolas,'Malgun Gothic',monospace;">{escaped_market}</div>
+      </div>{calendar_card_html}
       <div style="font-size:15px;line-height:1.75;color:#1f2937;">
         {body_html}
       </div>
     </div>
     <div style="padding:14px 24px;background-color:#f9fafb;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
-      텔레그램 챗봇과 동일한 리포트가 발송되었습니다. 후속 질문은 텔레그램 채팅방에서 바로 이어서 물어보실 수 있습니다.
+      이메일은 전체 지표·경제 캘린더가 포함된 풀 리포트이며, 텔레그램에는 핵심 요약본이 발송되었습니다. 후속 질문은 텔레그램 채팅방에서 바로 이어가실 수 있습니다.
     </div>
   </div>
 </body>
@@ -1602,6 +1952,7 @@ def send_email_report(
     market_summary: str,
     ai_body_html: str,
     plain_report: str,
+    calendar_summary: str = "",
 ) -> bool:
     """
     Gmail SMTP SSL(465)로 HTML + 일반 텍스트 리포트를 발송합니다.
@@ -1621,11 +1972,13 @@ def send_email_report(
         return False
 
     subject = (
-        f"[주간 매크로 리뷰 & 투자 전략] {date_str}"
+        f"[주간 IB 매크로 리뷰 & 투자 전략] {date_str}"
         if mode == "weekly"
-        else f"[모닝 매크로 & 투자 브리핑] {date_str}"
+        else f"[모닝 IB 매크로 & 전략 브리핑] {date_str}"
     )
-    email_html = build_email_html(date_str, mode, market_summary, ai_body_html)
+    email_html = build_email_html(
+        date_str, mode, market_summary, ai_body_html, calendar_summary=calendar_summary
+    )
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = str(Header(subject, "utf-8"))
@@ -1808,8 +2161,13 @@ def run_pipeline(
             )
 
     if dry_run:
-        print("🧪 [Dry-Run 모드] 샘플 데이터로 지표·프롬프트·HTML 정제·분할 로직을 검증합니다.")
+        print("🧪 [Dry-Run 모드] 샘플 데이터로 지표·캘린더·프롬프트·HTML 정제·분할 로직을 검증합니다.")
         market_summary = _build_sample_market_summary()
+        calendar_summary = (
+            "[향후 48시간 예정 주요 일정 (KST)]\n"
+            "- 🔴 [11/22(금) 22:30 KST | USD] Non-Farm Employment Change (예상 86K / 이전 165K)"
+        )
+        previous_report_context = ""
         news_summary = (
             "[CNBC Economy | 11/22 00:04] Tech outages are fueling a new doomsday economy\n"
             "  - 요약: 기술 인프라 장애 우려가 시장 변동성과 리스크 프리미엄을 자극하고 있습니다.\n\n"
@@ -1820,18 +2178,32 @@ def run_pipeline(
         market_summary = get_market_data()
         print("2️⃣ 연준·한은 · CNBC · 연합뉴스 · 한국경제 · Google News 최신 기사 수집 중...")
         news_summary = collect_all_news(mode=resolved_mode)
+        print("📅 주요 경제 캘린더(KST) 및 직전 리포트 컨텍스트 확인 중...")
+        calendar_summary = get_economic_calendar(mode=resolved_mode)
+        previous_report_context = fetch_previous_report_from_worker(date_str)
 
-    prompt = build_investor_prompt(date_str, market_summary, news_summary, mode=resolved_mode)
+    prompt = build_investor_prompt(
+        date_str,
+        market_summary,
+        news_summary,
+        mode=resolved_mode,
+        calendar_summary=calendar_summary,
+        previous_report_context=previous_report_context,
+    )
 
     if fetch_only:
-        print("✅ [Fetch-Only 완료] 실제 지표 및 뉴스 수집 결과를 반환합니다.")
+        print("✅ [Fetch-Only 완료] 실제 지표·경제 캘린더·뉴스 수집 결과를 반환합니다.")
+        cal_preview = calendar_summary or "(예정된 주요 일정 없음)"
         return (
             f"=== [수집된 마켓 지표] ===\n{market_summary}\n\n"
+            f"=== [경제 캘린더] ===\n{cal_preview}\n\n"
             f"=== [수집된 핵심 뉴스] ===\n{news_summary}\n\n"
             f"=== [생성된 프롬프트 길이: {len(prompt)}자] ==="
         )
 
-    header = _build_report_header(date_str, market_summary, mode=resolved_mode)
+    telegram_market_summary = _build_compact_market_summary(market_summary)
+    telegram_header = _build_report_header(date_str, telegram_market_summary, mode=resolved_mode)
+    full_header = _build_report_header(date_str, market_summary, mode=resolved_mode)
     if dry_run and not GEMINI_API_KEY:
         ai_body = _build_sample_report_body(mode=resolved_mode)
     else:
@@ -1839,33 +2211,41 @@ def run_pipeline(
         ai_body = generate_ai_report(prompt)
 
     sanitized_ai_body = sanitize_telegram_html(ai_body)
-    report = sanitize_telegram_html(header + sanitized_ai_body)
+    telegram_report = sanitize_telegram_html(telegram_header + sanitized_ai_body)
+    full_report = sanitize_telegram_html(full_header + sanitized_ai_body)
 
     if dry_run:
-        chunks = split_message(report, max_length=TELEGRAM_MAX_LENGTH)
-        email_html = build_email_html(date_str, resolved_mode, market_summary, sanitized_ai_body)
-        print(
-            f"✅ [Dry-Run 완료] 생성 길이: {len(report)}자 (분할: {len(chunks)}개, "
-            f"이메일 HTML: {len(email_html)}자)"
+        chunks = split_message(telegram_report, max_length=TELEGRAM_MAX_LENGTH)
+        email_html = build_email_html(
+            date_str,
+            resolved_mode,
+            market_summary,
+            sanitized_ai_body,
+            calendar_summary=calendar_summary,
         )
-        return report
+        print(
+            f"✅ [Dry-Run 완료] 텔레그램 요약본: {len(telegram_report)}자 (분할: {len(chunks)}개) | "
+            f"이메일 풀 HTML: {len(email_html)}자"
+        )
+        return telegram_report
 
     print("4️⃣ 텔레그램 메시지 전송 중...")
-    if not send_telegram_message(report):
+    if not send_telegram_message(telegram_report):
         raise RuntimeError(
             "텔레그램 메시지 전송에 실패했습니다. "
             "TELEGRAM_TOKEN, TELEGRAM_CHAT_ID 및 봇과의 대화 시작(/start) 여부를 확인해 주세요."
         )
     print("✅ 텔레그램 AI 투자·매크로 리포트 발송 완료!")
-    sync_report_to_worker(date_str, resolved_mode, market_summary, news_summary, report)
+    sync_report_to_worker(date_str, resolved_mode, market_summary, news_summary, full_report)
     send_email_report(
         date_str,
         resolved_mode,
         market_summary,
         sanitized_ai_body,
-        _strip_html_tags(report),
+        _strip_html_tags(full_report),
+        calendar_summary=calendar_summary,
     )
-    return report
+    return telegram_report
 
 
 if __name__ == "__main__":

@@ -231,6 +231,15 @@ export default {
         return await handleSyncReport(request, env);
       }
 
+      if (request.method === "GET" && url.pathname === "/latest-report") {
+        const provided = request.headers.get("X-Report-Sync-Secret");
+        if (!(await verifySecret(provided, env.REPORT_SYNC_SECRET))) {
+          return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+        }
+        const latestReport = await env.REPORT_KV.get<StoredReport>(LATEST_REPORT_KEY, "json");
+        return Response.json({ ok: true, report: latestReport ?? null });
+      }
+
       if (request.method === "POST" && url.pathname === "/webhook") {
         const providedSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
         if (!(await verifySecret(providedSecret, env.WEBHOOK_SECRET))) {

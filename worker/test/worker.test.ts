@@ -139,6 +139,31 @@ describe("worker routes", () => {
       has_latest_report: true,
       latest_report_date: "2026년 11월 22일 (일)",
     });
+
+    const unauthLatest = await worker.fetch(
+      new Request("https://bot.test/latest-report", {
+        headers: { "X-Report-Sync-Secret": "wrong" },
+      }),
+      env,
+      ctx,
+    );
+    expect(unauthLatest.status).toBe(401);
+
+    const validLatest = await worker.fetch(
+      new Request("https://bot.test/latest-report", {
+        headers: { "X-Report-Sync-Secret": "super-secret-sync-token" },
+      }),
+      env,
+      ctx,
+    );
+    expect(validLatest.status).toBe(200);
+    expect(await validLatest.json()).toMatchObject({
+      ok: true,
+      report: {
+        date: "2026년 11월 22일 (일)",
+        report: "오늘 아침 브리핑 전문입니다.",
+      },
+    });
   });
 
   it("authenticates webhook secret, ignores unauthorized chats, and answers /리포트", async () => {
