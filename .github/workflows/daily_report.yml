@@ -17,18 +17,50 @@ on:
           - auto
           - daily
           - weekly
+      force:
+        description: '오늘 리포트가 이미 발송됐어도 강제로 다시 실행'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+# 같은 리포트가 두 번 발송되지 않도록 동시 실행을 막습니다(겹치면 뒤 실행은 대기 후 중복 가드에서 걸러짐).
+concurrency:
+  group: daily-finance-report
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   run-report:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Cloudflare Worker(cloudflare-dispatch/)가 07:12 KST에 workflow_dispatch로 띄우는 방식으로
+    # 전환한 뒤에는 저장소 Variable `GITHUB_SCHEDULE_ENABLED=false`만 두면 GitHub schedule 실행이
+    # 꺼집니다(파일 수정 없이 전환·복귀 가능). Variable이 없으면 기존처럼 schedule도 실행됩니다.
+    if: ${{ github.event_name != 'schedule' || vars.GITHUB_SCHEDULE_ENABLED != 'false' }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: 오늘(KST) 리포트 중복 발송 확인
+        id: dedupe
+        env:
+          WORKER_SYNC_URL: ${{ vars.WORKER_SYNC_URL }}
+          REPORT_SYNC_SECRET: ${{ secrets.REPORT_SYNC_SECRET }}
+          FORCE_RUN: ${{ github.event.inputs.force || 'false' }}
+        run: python3 scripts/check_duplicate_report.py
+
       - uses: actions/setup-python@v5
+        if: steps.dedupe.outputs.skip != 'true'
         with:
           python-version: '3.11'
       - run: pip install -r requirements.txt
+        if: steps.dedupe.outputs.skip != 'true'
       - name: Run analysis bot
+        if: steps.dedupe.outputs.skip != 'true'
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
