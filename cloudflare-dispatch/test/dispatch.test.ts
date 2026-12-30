@@ -49,7 +49,7 @@ describe("dispatchWorkflow", () => {
         GITHUB_WORKFLOW_FILE: "daily_report.yml",
         GITHUB_REF: "main",
       },
-      { trigger: "cron:12 22 * * 0-5" }
+      { trigger: "cron:12 22 * * SUN-FRI" }
     );
 
     expect(result.ok).toBe(true);

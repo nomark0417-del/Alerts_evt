@@ -13,9 +13,9 @@
       "head_sampling_rate": 1
     }
   },
-  // UTC 일~금 22:12 = KST 월~토 07:12 (daily_report.yml의 12 22 * * 1-5 + 12 22 * * 0 과 같은 요일 범위)
+  // Cloudflare cron은 요일 숫자가 1=일요일(0 불가)이라 요일 이름 사용. UTC 일~금 22:12 = KST 월~토 07:12 (daily_report.yml의 12 22 * * 1-5 + 12 22 * * 0 과 같은 요일 범위)
   "triggers": {
-    "crons": ["12 22 * * 0-5"]
+    "crons": ["12 22 * * SUN-FRI"]
   },
   "vars": {
     "GITHUB_REPO": "nomark0417-del/Alerts_evt",

@@ -5,7 +5,7 @@
  * Cloudflare Worker cron이 정시에 GitHub `workflow_dispatch`를 호출해 리포트를 제시간에 띄웁니다.
  * (`workflow_dispatch`는 분 단위 정시 실행이 확인됨)
  *
- * cron: "12 22 * * 0-5" (UTC) = KST 월~토 07:12
+ * cron: "12 22 * * SUN-FRI" (UTC) = KST 월~토 07:12
  *   UTC 일 22:12 = KST 월 07:12 … UTC 금 22:12 = KST 토 07:12
  *   (기존 daily_report.yml의 `12 22 * * 1-5` + `12 22 * * 0` 두 줄과 같은 요일 범위)
  *
