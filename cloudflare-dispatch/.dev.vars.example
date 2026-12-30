@@ -1,0 +1,9 @@
+# GITHUB_DISPATCH_TOKEN: fine-grained PAT (nomark0417-del/Alerts_evt, Actions: Read and write)
+GITHUB_DISPATCH_TOKEN=github_pat_xxxxxxxxxxxxxxxxxxxx
+# 선택: 저장소/워크플로/브랜치를 바꿀 때
+# GITHUB_REPO=nomark0417-del/Alerts_evt
+# GITHUB_WORKFLOW_FILE=daily_report.yml
+# GITHUB_REF=main
+# DISPATCH_MODE=auto
+# 선택: POST /dispatch 수동 호출을 보호하려면 설정
+# DISPATCH_SECRET=change-me

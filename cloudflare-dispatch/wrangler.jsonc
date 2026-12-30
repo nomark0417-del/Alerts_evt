@@ -1,0 +1,26 @@
+{
+  // Alerts_evt 07:12 KST 정시 발송 트리거 (GitHub Actions workflow_dispatch 호출)
+  // 배포: npm install && npx wrangler deploy  (시크릿: npx wrangler secret put GITHUB_DISPATCH_TOKEN)
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "alerts-evt-dispatch",
+  "account_id": "00423d3d0067ff80d32dcb897808adf4",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  // UTC 일~목 22:12 = KST 월~금 07:12 (daily_report.yml의 12 22 * * 1-5 + 12 22 * * 0 과 같은 요일 범위)
+  "triggers": {
+    "crons": ["12 22 * * 0-4"]
+  },
+  "vars": {
+    "GITHUB_REPO": "nomark0417-del/Alerts_evt",
+    "GITHUB_WORKFLOW_FILE": "daily_report.yml",
+    "GITHUB_REF": "main",
+    "DISPATCH_MODE": "auto"
+  }
+}
