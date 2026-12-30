@@ -67,7 +67,12 @@ def fetch_latest_report(worker_sync_url: str, secret: str) -> Tuple[Optional[Dic
     """성공하면 (report dict 또는 None, 사유) 를 돌려줍니다."""
     request = urllib.request.Request(
         latest_report_url(worker_sync_url),
-        headers={"X-Report-Sync-Secret": secret, "Accept": "application/json"},
+        headers={
+            "X-Report-Sync-Secret": secret,
+            "Accept": "application/json",
+            # Cloudflare는 기본 `Python-urllib/x.y` UA를 error 1010(HTTP 403)으로 차단합니다.
+            "User-Agent": "alerts-evt-dedupe/1.0",
+        },
     )
     try:
         with urllib.request.urlopen(request, timeout=LOOKUP_TIMEOUT_SECONDS) as response:
