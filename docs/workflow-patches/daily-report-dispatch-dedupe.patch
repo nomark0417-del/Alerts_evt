@@ -26,9 +26,9 @@
      runs-on: ubuntu-latest
      timeout-minutes: 10
 +    # Cloudflare Worker(cloudflare-dispatch/)가 07:12 KST에 workflow_dispatch로 띄우는 방식으로
-+    # 전환한 뒤에는 저장소 Variable `GITHUB_SCHEDULE_ENABLED=false`만 두면 GitHub schedule 실행이
++    # 전환한 뒤에는 저장소 Variable `SCHEDULE_ENABLED=false`만 두면 GitHub schedule 실행이
 +    # 꺼집니다(파일 수정 없이 전환·복귀 가능). Variable이 없으면 기존처럼 schedule도 실행됩니다.
-+    if: ${{ github.event_name != 'schedule' || vars.GITHUB_SCHEDULE_ENABLED != 'false' }}
++    if: ${{ github.event_name != 'schedule' || vars.SCHEDULE_ENABLED != 'false' }}
      steps:
        - uses: actions/checkout@v4
 +

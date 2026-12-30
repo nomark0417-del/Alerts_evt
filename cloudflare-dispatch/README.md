@@ -52,7 +52,7 @@ curl -X POST "https://alerts-evt-dispatch.<계정>.workers.dev/dispatch?mode=aut
 ## 4. 기존 GitHub schedule 끄기 (전환 체크리스트)
 
 > **중요**: 워크플로 변경(`.github/workflows/daily_report.yml`)은 `docs/workflow-patches/daily-report-dispatch-dedupe.patch`
-> 로 들어 있습니다. 아래 1번으로 먼저 적용해야 중복 가드와 `GITHUB_SCHEDULE_ENABLED` 스위치가 생깁니다.
+> 로 들어 있습니다. 아래 1번으로 먼저 적용해야 중복 가드와 `SCHEDULE_ENABLED` 스위치가 생깁니다.
 
 1. 저장소 루트에서 패치 적용 후 커밋·push
    ```bash
@@ -63,7 +63,7 @@ curl -X POST "https://alerts-evt-dispatch.<계정>.workers.dev/dispatch?mode=aut
    → `concurrency`(동시 실행 차단), `force` 입력, **같은 날 중복 발송 가드**(`scripts/check_duplicate_report.py`),
    `schedule` 실행 스위치가 켜집니다.
 2. 위 2~3단계로 워커를 배포하고 `/dispatch` 로 한 번 성공시키기
-3. `Settings → Secrets and variables → Actions → Variables` 에 **`GITHUB_SCHEDULE_ENABLED` = `false`** 추가
+3. `Settings → Secrets and variables → Actions → Variables` 에 **`SCHEDULE_ENABLED` = `false`** 추가
    → GitHub `schedule` 실행이 꺼지고 워커 cron만 남습니다. (되돌리려면 변수를 지우거나 `true`)
 4. 다음 날 07:12 KST에 실행 시각을 확인
 

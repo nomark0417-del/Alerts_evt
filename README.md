@@ -32,7 +32,7 @@
 - *(선택)* `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`: 아침 리포트를 Gmail로도 동시에 받을 때 사용 (`EMAIL_TO` Variable로 수신 주소 변경 가능)
 - *(선택)* `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`: 네이버 뉴스 검색 API 키
 - *(선택 Variable)* `GEMINI_MODEL`: 우선 사용할 Gemini 모델 지정
-- *(선택 Variable)* `GITHUB_SCHEDULE_ENABLED`: `false` 로 두면 GitHub `schedule` 실행을 끕니다(Cloudflare Worker 정시 발송으로 전환한 뒤 사용)
+- *(선택 Variable)* `SCHEDULE_ENABLED`: `false` 로 두면 GitHub `schedule` 실행을 끕니다(Cloudflare Worker 정시 발송으로 전환한 뒤 사용)
 
 ## Gmail 동시 발송 설정 (선택)
 Google 2단계 인증 후 [Google 앱 비밀번호](https://myaccount.google.com/apppasswords)에서 16자리 앱 비밀번호를 발급받아 아래 스크립트로 1회 등록하면, 매일 아침 텔레그램과 동일한 리포트를 Gmail HTML 뉴스레터로도 받아볼 수 있습니다.
