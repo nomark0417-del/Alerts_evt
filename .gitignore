@@ -221,5 +221,7 @@ __marimo__/
 
 # Cloudflare Worker
 worker/node_modules/
+cloudflare-dispatch/node_modules/
 worker/.wrangler/
 worker/.dev.vars
+cloudflare-dispatch/.dev.vars
