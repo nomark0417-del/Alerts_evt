@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import worker, {
   dispatchWorkflow,
-  isWeekendKst,
+  isSundayKst,
   kstParts,
   normalizeMode,
 } from "../src/index";
@@ -12,19 +12,19 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("kstParts / weekend", () => {
-  it("UTC 일~목 22:12 = KST 월~금 07:12", () => {
+describe("kstParts / sunday guard", () => {
+  it("UTC 일~금 22:12 = KST 월~토 07:12 (발송 대상)", () => {
     const kst = kstParts(new Date("2026-12-29T22:12:00Z")); // 화 UTC → 수 KST
     expect(kst.isoDate).toBe("2026-12-30");
     expect(kst.hour).toBe(7);
     expect(kst.minute).toBe(12);
     expect(kst.weekday).toBe(3);
-    expect(isWeekendKst(new Date("2026-12-29T22:12:00Z"))).toBe(false);
+    expect(isSundayKst(new Date("2026-12-29T22:12:00Z"))).toBe(false);
+    expect(isSundayKst(new Date("2027-01-01T22:12:00Z"))).toBe(false); // KST 토 07:12 (금요일 미국장 마감)
   });
 
-  it("KST 토·일은 주말로 판정", () => {
-    expect(isWeekendKst(new Date("2027-01-01T22:12:00Z"))).toBe(true); // KST 토 07:12
-    expect(isWeekendKst(new Date("2027-01-02T22:12:00Z"))).toBe(true); // KST 일 07:12
+  it("KST 일요일만 건너뛰도록 판정", () => {
+    expect(isSundayKst(new Date("2027-01-02T22:12:00Z"))).toBe(true); // KST 일 07:12
   });
 });
 
@@ -49,7 +49,7 @@ describe("dispatchWorkflow", () => {
         GITHUB_WORKFLOW_FILE: "daily_report.yml",
         GITHUB_REF: "main",
       },
-      { trigger: "cron:12 22 * * 0-4" }
+      { trigger: "cron:12 22 * * 0-5" }
     );
 
     expect(result.ok).toBe(true);

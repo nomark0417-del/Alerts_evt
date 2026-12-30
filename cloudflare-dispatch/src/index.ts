@@ -5,8 +5,8 @@
  * Cloudflare Worker cron이 정시에 GitHub `workflow_dispatch`를 호출해 리포트를 제시간에 띄웁니다.
  * (`workflow_dispatch`는 분 단위 정시 실행이 확인됨)
  *
- * cron: "12 22 * * 0-4" (UTC) = KST 월~금 07:12
- *   UTC 일 22:12 = KST 월 07:12 … UTC 목 22:12 = KST 금 07:12
+ * cron: "12 22 * * 0-5" (UTC) = KST 월~토 07:12
+ *   UTC 일 22:12 = KST 월 07:12 … UTC 금 22:12 = KST 토 07:12
  *   (기존 daily_report.yml의 `12 22 * * 1-5` + `12 22 * * 0` 두 줄과 같은 요일 범위)
  *
  * 필요한 시크릿: GITHUB_DISPATCH_TOKEN
@@ -77,10 +77,10 @@ export function kstParts(now: Date = new Date()): {
   };
 }
 
-/** KST 토·일은 리포트를 보내지 않습니다(화~토 daily, 월 weekly 편성). */
-export function isWeekendKst(now: Date = new Date()): boolean {
+/** KST 일요일은 리포트를 보내지 않습니다(화~토 daily, 월 weekly 편성). */
+export function isSundayKst(now: Date = new Date()): boolean {
   const { weekday } = kstParts(now);
-  return weekday === 0 || weekday === 6;
+  return weekday === 0;
 }
 
 export function normalizeMode(value: string | undefined): ReportMode {
@@ -236,8 +236,8 @@ export default {
     env: Env,
     ctx: ExecutionContextLike
   ): Promise<void> {
-    if (isWeekendKst(new Date())) {
-      console.log(JSON.stringify({ message: "dispatch_skipped_weekend", cron: controller.cron }));
+    if (isSundayKst(new Date())) {
+      console.log(JSON.stringify({ message: "dispatch_skipped_sunday", cron: controller.cron }));
       return;
     }
     ctx.waitUntil(
@@ -268,7 +268,7 @@ export default {
         kst_now: `${kst.isoDate} ${String(kst.hour).padStart(2, "0")}:${String(
           kst.minute
         ).padStart(2, "0")}`,
-        cron_kst: "매주 월~금 07:12 KST (UTC 22:12 일~목)",
+        cron_kst: "매주 월~토 07:12 KST (UTC 22:12 일~금)",
       });
     }
 

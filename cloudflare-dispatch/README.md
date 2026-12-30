@@ -6,7 +6,7 @@ GitHub Actions의 `schedule`은 실행이 수십 분~수 시간 밀립니다. �
 `daily_report.yml`의 `workflow_dispatch`를 호출**하도록 만든 경량 트리거입니다.
 
 ```
-Cloudflare Worker cron  (UTC 12 22 * * 0-4 = KST 월~금 07:12)
+Cloudflare Worker cron  (UTC 12 22 * * 0-5 = KST 월~토 07:12)
         │  POST /repos/nomark0417-del/Alerts_evt/actions/workflows/daily_report.yml/dispatches
         ▼
 GitHub Actions workflow_dispatch  →  main.py → 텔레그램 + Gmail 발송
@@ -31,7 +31,7 @@ npx wrangler secret put GITHUB_DISPATCH_TOKEN   # 위에서 만든 PAT 붙여넣
 npx wrangler deploy
 ```
 
-배포하면 `https://alerts-evt-dispatch.<계정>.workers.dev`가 생기고, cron(`12 22 * * 0-4`)이 자동 등록됩니다.
+배포하면 `https://alerts-evt-dispatch.<계정>.workers.dev`가 생기고, cron(`12 22 * * 0-5`)이 자동 등록됩니다.
 
 ## 3. 확인
 
@@ -92,8 +92,8 @@ curl -X POST "https://alerts-evt-dispatch.<계정>.workers.dev/dispatch?mode=aut
 cp .dev.vars.example .dev.vars   # 토큰 채우기
 npm run dev                      # http://127.0.0.1:8787/health
 npm run typecheck
-npm run test                     # vitest: 디스패치 URL·본문·재시도·주말 스킵·/health 검증
+npm run test                     # vitest: 디스패치 URL·본문·재시도·일요일 스킵·/health 검증
 ```
 
 `wrangler dev --test-scheduled` 로 cron 실행을 흉내 낼 수 있습니다:
-`curl "http://127.0.0.1:8787/__scheduled?cron=12+22+*+*+0-4"`
+`curl "http://127.0.0.1:8787/__scheduled?cron=12+22+*+*+0-5"`

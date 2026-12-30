@@ -3,18 +3,18 @@
 개인투자자와 거시경제 관점의 **데일리 모닝 브리핑 & 주간 매크로 리포트** 텔레그램 자동화 봇입니다.
 
 ## 발송 스케줄
-목표 시각은 **매주 월~금 07:12 KST**입니다(화~토 daily, 월 weekly 편성).
+목표 시각은 **매주 월~토 07:12 KST**입니다(화~토 daily, 월 weekly 편성).
 
 - **GitHub Actions `schedule`** (기존): `12 22 * * 1-5` + `12 22 * * 0` (UTC) = KST 07:12 트리거.
   다만 GitHub 무료 러너의 `schedule`은 **수십 분~수 시간 지연**됩니다(2026-12-21~12-30 실측 실행 시각 10:13~13:14 KST).
 - **Cloudflare Worker cron (정시 발송, 권장)**: [`cloudflare-dispatch/`](cloudflare-dispatch/README.md) 가
-  07:12 KST(UTC `12 22 * * 0-4`)에 `workflow_dispatch`를 호출합니다. `workflow_dispatch`는 분 단위 정시 실행이 확인됐습니다.
+  07:12 KST(UTC `12 22 * * 0-5`)에 `workflow_dispatch`를 호출합니다. `workflow_dispatch`는 분 단위 정시 실행이 확인됐습니다.
   설정 방법·전환 체크리스트는 [`cloudflare-dispatch/README.md`](cloudflare-dispatch/README.md) 참고.
 - **중복 발송 방지**: 워커 트리거와 기존 `schedule`이 같은 날 겹쳐도,
   `scripts/check_duplicate_report.py` 가 Worker KV의 최신 리포트 `synced_at`(KST)을 확인해 이미 발송된 날이면
   건너뜁니다(강제 실행은 `workflow_dispatch`의 `force=true`). 워크플로 변경분은
   `docs/workflow-patches/daily-report-dispatch-dedupe.patch` 로 들어 있습니다.
-- `workflow_dispatch`로 수동 실행 시 `auto` / `daily` / `weekly` 를 고를 수 있습니다(주말 중복 발송 제외).
+- `workflow_dispatch`로 수동 실행 시 `auto` / `daily` / `weekly` 를 고를 수 있습니다(일요일 중복 발송 제외).
 
 ## 수집 지표 및 뉴스 소스
 - **증시 & 심리**: S&P 500(`^GSPC`), 나스닥(`^IXIC`), 필라델피아 반도체(`^SOX`), 코스피(`^KS11`), VIX(`^VIX`)
